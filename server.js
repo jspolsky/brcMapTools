@@ -65,26 +65,6 @@ const server = http.createServer((req, res) => {
   } else if (url === '/camps.json') {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(campsJson);
-  } else if (url === '/diagnostics' && req.method === 'POST') {
-    let body = '';
-    req.on('data', chunk => { body += chunk; });
-    req.on('end', () => {
-      try {
-        const { unmatchedCanonical = [], unmatchedExtracted = [] } = JSON.parse(body);
-        const outDir = path.join(__dirname, '2025');
-        writeFileSync(path.join(outDir, 'unmatched-canonical.txt'),
-                      unmatchedCanonical.join('\n') + '\n');
-        writeFileSync(path.join(outDir, 'unmatched-extracted.txt'),
-                      unmatchedExtracted.join('\n') + '\n');
-        console.log(`Diagnostics: ${unmatchedCanonical.length} canonical-only, ` +
-                    `${unmatchedExtracted.length} extracted-only`);
-        res.writeHead(200, { 'Content-Type': 'text/plain' });
-        res.end(`wrote ${unmatchedCanonical.length} + ${unmatchedExtracted.length}\n`);
-      } catch (err) {
-        res.writeHead(400, { 'Content-Type': 'text/plain' });
-        res.end('Bad request: ' + err.message);
-      }
-    });
   } else {
     res.writeHead(404, { 'Content-Type': 'text/plain' });
     res.end('Not found');

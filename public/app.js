@@ -10,7 +10,6 @@ const view = { scale: 1, tx: 0, ty: 0, initialized: false };
 let campOutlines = [];          // [{ path: Path2D, bbox, cmds, name, matched }]
 let callouts = [];              // [{ aX, aY, bX, bY }] — leader lines from Listed Name Callouts
 let canonicalByKey = new Map(); // normalizedKey -> original camps.json name
-let matchedKeys = new Set();    // normalizedKeys we did successfully match on the map
 let hoveredIdx = -1;
 let hoveredName = '';
 let lastClientX = 0, lastClientY = 0;
@@ -138,7 +137,6 @@ function buildHitTest() {
 }
 
 function precomputeNames() {
-  matchedKeys = new Set();
   let matched = 0, unmatched = 0;
   for (const co of campOutlines) {
     const name = findCalloutNameForPath(co) || findCampNameForPath(co);
@@ -146,7 +144,6 @@ function precomputeNames() {
     const key = name ? normalizeName(name) : '';
     if (name && canonicalByKey.size && canonicalByKey.has(key)) {
       co.matched = true;
-      matchedKeys.add(key);
       matched++;
     } else {
       co.matched = false;
@@ -159,34 +156,6 @@ function precomputeNames() {
   } else {
     console.log(`Resolved names for ${campOutlines.length} unique outlines (no canonical list — all marked unmatched)`);
   }
-}
-
-function postDiagnostics() {
-  if (!canonicalByKey.size) return;
-  // Canonical entries we never found on the map.
-  const unmatchedCanonical = [];
-  for (const [key, original] of canonicalByKey) {
-    if (!matchedKeys.has(key)) unmatchedCanonical.push(original);
-  }
-  unmatchedCanonical.sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
-  // Names we extracted from the map that don't resolve to anything in camps.json.
-  // Dedupe by string but show how many polygons produced each (sometimes the same
-  // wrong name comes out of multiple polygons — useful signal).
-  const extractedCounts = new Map();
-  for (const co of campOutlines) {
-    if (co.matched || !co.name) continue;
-    extractedCounts.set(co.name, (extractedCounts.get(co.name) || 0) + 1);
-  }
-  const unmatchedExtracted = [...extractedCounts.entries()]
-    .sort((a, b) => a[0].localeCompare(b[0], undefined, { sensitivity: 'base' }))
-    .map(([name, n]) => n > 1 ? `${name}\t(×${n})` : name);
-
-  fetch('/diagnostics', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ unmatchedCanonical, unmatchedExtracted }),
-  }).then(r => r.text()).then(t => console.log('Diagnostics written:', t.trim()))
-    .catch(err => console.warn('Failed to POST diagnostics:', err));
 }
 
 // Angle tolerance for grouping a label's letters. Camp labels in this PDF are
@@ -694,7 +663,6 @@ Promise.all([
   const unclosed = layerData.paths.filter(isUnclosedCampOutline).length;
   if (unclosed) console.log(`Unclosed camp outlines (drawn red): ${unclosed}`);
   precomputeNames();
-  postDiagnostics();
   fitToWindow();
   requestDraw();
 }).catch(err => {
