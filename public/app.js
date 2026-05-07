@@ -14,6 +14,22 @@ let hoveredIdx = -1;
 let hoveredName = '';
 let lastClientX = 0, lastClientY = 0;
 
+// Interactive Polygon Closing Mode state
+let unclosedList = [];             // [{ pathItems: [...], bbox, key }] — deduped by polygonKey
+let interactiveMode = false;
+let currentUnclosedIdx = 0;
+let pendingCorrection = null;      // { type, pathItems, key, originalCmdsPerItem? }
+
+// Polygon redraw drawing-mode state
+let drawingMode = false;
+let drawingTargetEntry = null;     // unclosedList entry whose polygon is being redrawn
+let drawingPoints = [];            // [[x, y], ...] in PDF user space
+let drawingCursorPdf = null;       // [x, y] last cursor pos in PDF user space (rubber-band)
+                                   //  — already snapped if a snap target is active
+let drawingSnapCandidates = [];    // [[x, y], ...] vertices of all camp polygons in PDF user space
+let drawingSnapHit = null;         // [x, y] of the currently-active snap target, or null
+const SNAP_THRESHOLD_PX = 5;       // device pixels
+
 function normalizeName(s) {
   return String(s)
     .toLowerCase()
@@ -68,6 +84,499 @@ function addCmdsToCurrentPath(cmds) {
       case 'Z': ctx.closePath(); break;
     }
   }
+}
+
+// Lightweight bbox of a cmd list — same coordinate set as buildPath2D's tracked
+// extent (control points included for curves), so the resulting key matches.
+function computeCmdsBbox(cmds) {
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  const see = (x, y) => {
+    if (x < minX) minX = x; if (x > maxX) maxX = x;
+    if (y < minY) minY = y; if (y > maxY) maxY = y;
+  };
+  for (const c of cmds) {
+    switch (c[0]) {
+      case 'M': case 'L': see(c[1], c[2]); break;
+      case 'C': see(c[1], c[2]); see(c[3], c[4]); see(c[5], c[6]); break;
+      case 'V': see(c[1], c[2]); see(c[3], c[4]); break;
+      case 'Y': see(c[1], c[2]); see(c[3], c[4]); break;
+    }
+  }
+  return [minX, minY, maxX, maxY];
+}
+
+// Stable identifier for a Camp Outlines polygon. Same formula as buildHitTest's
+// dedup key (eps=0.5 PDF units), so a single polygonKey matches both artboard
+// duplicates and survives across PDF re-extractions.
+const POLYGON_KEY_EPS = 0.5;
+function polygonKeyFromBbox(bbox) {
+  return [
+    Math.round(bbox[0] / POLYGON_KEY_EPS),
+    Math.round(bbox[1] / POLYGON_KEY_EPS),
+    Math.round(bbox[2] / POLYGON_KEY_EPS),
+    Math.round(bbox[3] / POLYGON_KEY_EPS),
+  ].join(',');
+}
+
+// Mutate `layerData.paths` in place to apply each correction. Runs before
+// buildHitTest so all downstream logic sees the corrected geometry.
+// Corrections are applied in document order — a redraw changes a polygon's
+// key, so any later correction targeting that polygon must use the new key.
+function applyCorrections(layerData, corrections) {
+  if (!Array.isArray(corrections) || !corrections.length) return;
+  for (const c of corrections) {
+    if (!c || typeof c.polygonKey !== 'string') continue;
+    if (c.type === 'delete_polygon') {
+      layerData.paths = layerData.paths.filter(item => {
+        if (item.layer !== 'Camp Outlines') return true;
+        return polygonKeyFromBbox(computeCmdsBbox(item.cmds)) !== c.polygonKey;
+      });
+    } else if (c.type === 'close_polygon') {
+      for (const item of layerData.paths) {
+        if (item.layer !== 'Camp Outlines') continue;
+        if (polygonKeyFromBbox(computeCmdsBbox(item.cmds)) !== c.polygonKey) continue;
+        if (item.cmds.length && item.cmds[item.cmds.length - 1][0] !== 'Z') {
+          item.cmds.push(['Z']);
+        }
+      }
+    } else if (c.type === 'redraw_polygon' && Array.isArray(c.newCmds)) {
+      for (const item of layerData.paths) {
+        if (item.layer !== 'Camp Outlines') continue;
+        if (polygonKeyFromBbox(computeCmdsBbox(item.cmds)) !== c.polygonKey) continue;
+        // Deep-ish copy: shallow copy of the cmds array; each cmd is itself
+        // an array but we never mutate cmd elements, only the cmds list.
+        item.cmds = c.newCmds.map(cmd => cmd.slice());
+      }
+    }
+  }
+}
+
+// ---- Interactive Polygon Closing Mode ----
+
+function buildUnclosedList() {
+  unclosedList = [];
+  if (!layerData) return;
+  // Group still-unclosed Camp Outline paths by polygonKey so artboard duplicates
+  // become a single navigable entry.
+  const byKey = new Map();
+  for (const item of layerData.paths) {
+    if (!isUnclosedCampOutline(item)) continue;
+    const bbox = computeCmdsBbox(item.cmds);
+    const key = polygonKeyFromBbox(bbox);
+    if (!byKey.has(key)) byKey.set(key, { pathItems: [], bbox, key });
+    byKey.get(key).pathItems.push(item);
+  }
+  unclosedList = [...byKey.values()];
+  // Stable order: top-down (high PDF Y first), then left-to-right.
+  unclosedList.sort((a, b) =>
+    (b.bbox[3] - a.bbox[3]) || (a.bbox[0] - b.bbox[0])
+  );
+}
+
+// Find the single campOutlines entry whose ORIGINAL bbox key matches `key`.
+// Artboard duplicates collapse to one entry during buildHitTest, so this is
+// always 0 or 1 result. Match against the entry's current bbox via key.
+function findCampOutlineByKey(key) {
+  for (const co of campOutlines) {
+    if (polygonKeyFromBbox(co.bbox) === key) return co;
+  }
+  return null;
+}
+
+function sortCampOutlinesByArea() {
+  campOutlines.sort((a, b) => {
+    const aA = (a.bbox[2] - a.bbox[0]) * (a.bbox[3] - a.bbox[1]);
+    const bA = (b.bbox[2] - b.bbox[0]) * (b.bbox[3] - b.bbox[1]);
+    return aA - bA;
+  });
+}
+
+// Update the single hit-test entry to reflect a pending preview, so hover /
+// yellow-fill match what the user sees. Returns a saved-state record for
+// later restore on REJECT.
+//   type 'close' / 'redraw': rebuild path/bbox from the (already-mutated) cmds.
+//   type 'delete': mark the entry hidden from hover and exclude from the
+//   yellow-fill render.
+function applyHitTestPreview(entry, type) {
+  const co = findCampOutlineByKey(entry.key);
+  if (!co) return null;
+  const saved = { co, path: co.path, bbox: co.bbox, cmds: co.cmds, hidden: !!co.previewHidden };
+  if (type === 'delete') {
+    co.previewHidden = true;
+  } else {
+    // Both close and redraw: cmds were already updated on the pathItems; the
+    // campOutline.cmds may also have been (close case mutates the same array)
+    // or may now be stale (redraw replaced cmds). Refresh from pathItems[0].
+    const fresh = buildPath2D(entry.pathItems[0].cmds);
+    co.path = fresh.path;
+    co.bbox = fresh.bbox;
+    co.cmds = entry.pathItems[0].cmds;
+  }
+  // Bbox may have shifted (especially after redraw); preserve the
+  // smallest-area-wins hover semantics.
+  sortCampOutlinesByArea();
+  hoveredIdx = -1;
+  hoveredName = '';
+  return saved;
+}
+
+function restoreHitTestPreview(saved) {
+  if (!saved) return;
+  const { co } = saved;
+  co.path = saved.path;
+  co.bbox = saved.bbox;
+  co.cmds = saved.cmds;
+  if (saved.hidden) co.previewHidden = true; else delete co.previewHidden;
+  sortCampOutlinesByArea();
+  hoveredIdx = -1;
+  hoveredName = '';
+}
+
+function commitHitTestPreview(saved, type) {
+  if (!saved) return;
+  const { co } = saved;
+  delete co.previewHidden;
+  if (type === 'delete') {
+    const idx = campOutlines.indexOf(co);
+    if (idx >= 0) campOutlines.splice(idx, 1);
+  }
+}
+
+// Snap-zoom so the bbox occupies ~50% of the smaller window dimension, centered.
+function zoomToBbox(bbox) {
+  if (!layerData) return;
+  const [x1, y1, x2, y2] = bbox;
+  const w = x2 - x1, h = y2 - y1;
+  if (!isFinite(w) || !isFinite(h) || w <= 0 || h <= 0) return;
+  const target = 0.5 * Math.min(canvas.width, canvas.height);
+  const s = target / Math.max(w, h);
+  view.scale = Math.max(0.001, Math.min(200, s));
+  const cx = (x1 + x2) / 2;
+  const cy = (y1 + y2) / 2;
+  view.tx = canvas.width  / 2 - view.scale * cx;
+  view.ty = canvas.height / 2 - view.scale * (layerData.height - cy);
+  view.initialized = true;
+  updateHoverFromCursor();
+}
+
+function discardPendingCorrection() {
+  if (!pendingCorrection) return;
+  // Both `close` and `redraw` mutate cmds during preview. `delete` is
+  // preview-only (paths aren't spliced until ACCEPT), so nothing to restore
+  // from cmds — but its hit-test entry was hidden, which we do undo.
+  if ((pendingCorrection.type === 'close' || pendingCorrection.type === 'redraw')
+      && pendingCorrection.originalCmdsPerItem) {
+    const { pathItems, originalCmdsPerItem } = pendingCorrection;
+    for (let i = 0; i < pathItems.length; i++) pathItems[i].cmds = originalCmdsPerItem[i];
+  }
+  restoreHitTestPreview(pendingCorrection.savedHit);
+  pendingCorrection = null;
+}
+
+function enterInteractiveMode() {
+  if (!unclosedList.length) return;
+  interactiveMode = true;
+  currentUnclosedIdx = 0;
+  discardPendingCorrection();
+  zoomToBbox(unclosedList[0].bbox);
+  renderStatusBar();
+  requestDraw();
+}
+
+function exitInteractiveMode() {
+  if (drawingMode) cancelDrawing();
+  discardPendingCorrection();
+  interactiveMode = false;
+  renderStatusBar();
+  requestDraw();
+}
+
+function goToUnclosed(idx) {
+  if (idx < 0 || idx >= unclosedList.length) return;
+  if (drawingMode) cancelDrawing();
+  discardPendingCorrection();
+  currentUnclosedIdx = idx;
+  zoomToBbox(unclosedList[idx].bbox);
+  renderStatusBar();
+  requestDraw();
+}
+
+function startCloseProposal() {
+  const entry = unclosedList[currentUnclosedIdx];
+  if (!entry) return;
+  // Mutate every artboard copy together so the preview is consistent.
+  const originalCmdsPerItem = entry.pathItems.map(p => p.cmds.slice());
+  for (const p of entry.pathItems) {
+    if (p.cmds.length && p.cmds[p.cmds.length - 1][0] !== 'Z') p.cmds.push(['Z']);
+  }
+  const savedHit = applyHitTestPreview(entry, 'close');
+  pendingCorrection = {
+    type: 'close', pathItems: entry.pathItems, key: entry.key,
+    originalCmdsPerItem, savedHit,
+  };
+  renderStatusBar();
+  requestDraw();
+}
+
+function startDeleteProposal() {
+  const entry = unclosedList[currentUnclosedIdx];
+  if (!entry) return;
+  // Don't mutate layerData.paths during preview — the renderer will draw the
+  // pending pathItems in a "marked for deletion" style; ACCEPT does the splice.
+  const savedHit = applyHitTestPreview(entry, 'delete');
+  pendingCorrection = { type: 'delete', pathItems: entry.pathItems, key: entry.key, savedHit };
+  renderStatusBar();
+  requestDraw();
+}
+
+// Collect every camp-polygon vertex (M plus each L/C/V/Y endpoint) so the
+// user's drawing can snap to them. Includes the redraw target's own vertices
+// — useful when redrawing to align with the original outline.
+function buildDrawingSnapCandidates() {
+  drawingSnapCandidates = [];
+  if (!layerData) return;
+  for (const item of layerData.paths) {
+    if (item.layer !== 'Camp Outlines') continue;
+    for (const c of item.cmds) {
+      switch (c[0]) {
+        case 'M': case 'L': drawingSnapCandidates.push([c[1], c[2]]); break;
+        case 'C': drawingSnapCandidates.push([c[5], c[6]]); break;
+        case 'V': case 'Y': drawingSnapCandidates.push([c[3], c[4]]); break;
+        // Z returns to the M point we already captured.
+      }
+    }
+  }
+}
+
+// Find a snap target within SNAP_THRESHOLD_PX device pixels of the cursor.
+// The first vertex of the in-progress polygon is also a snap target so that
+// closing the polygon by clicking the start is effortless.
+function findSnapPoint(pdfX, pdfY) {
+  const thresholdPdf = (SNAP_THRESHOLD_PX * dpr) / view.scale;
+  const t2 = thresholdPdf * thresholdPdf;
+  let best = null;
+  let bestD2 = Infinity;
+  for (const [x, y] of drawingSnapCandidates) {
+    const dx = x - pdfX, dy = y - pdfY;
+    const d2 = dx*dx + dy*dy;
+    if (d2 < t2 && d2 < bestD2) { bestD2 = d2; best = [x, y]; }
+  }
+  if (drawingPoints.length >= 1) {
+    const [x, y] = drawingPoints[0];
+    const dx = x - pdfX, dy = y - pdfY;
+    const d2 = dx*dx + dy*dy;
+    if (d2 < t2 && d2 < bestD2) { bestD2 = d2; best = [x, y]; }
+  }
+  return best;
+}
+
+// Enter polygon-drawing mode. The user clicks vertices; the original polygon
+// stays visible (red) as a reference. Click the first vertex (or press Enter)
+// to close, which transitions to a redraw preview (green) with ACCEPT/REJECT.
+function startRedrawProposal() {
+  const entry = unclosedList[currentUnclosedIdx];
+  if (!entry) return;
+  drawingMode = true;
+  drawingTargetEntry = entry;
+  drawingPoints = [];
+  drawingCursorPdf = null;
+  drawingSnapHit = null;
+  buildDrawingSnapCandidates();
+  canvas.style.cursor = 'crosshair';
+  renderStatusBar();
+  requestDraw();
+}
+
+function cancelDrawing() {
+  drawingMode = false;
+  drawingTargetEntry = null;
+  drawingPoints = [];
+  drawingCursorPdf = null;
+  drawingSnapHit = null;
+  drawingSnapCandidates = [];
+  canvas.style.cursor = 'grab';
+  renderStatusBar();
+  requestDraw();
+}
+
+// Convert (clientX, clientY) in CSS pixels to PDF user space. Returns null
+// if no layer data yet.
+function clientToPdf(clientX, clientY) {
+  if (!layerData) return null;
+  return deviceToPdf(clientX * dpr, clientY * dpr);
+}
+
+// Distance in device pixels from (clientX, clientY) to the device-space
+// projection of a PDF point.
+function clientToPdfPointDistDev(clientX, clientY, pdfPt) {
+  const devX = clientX * dpr, devY = clientY * dpr;
+  const projX = view.tx + view.scale * pdfPt[0];
+  const projY = view.ty + view.scale * (layerData.height - pdfPt[1]);
+  return Math.hypot(devX - projX, devY - projY);
+}
+
+function handleDrawingClick(clientX, clientY) {
+  if (!drawingMode || !layerData) return;
+  // If the cursor is currently snapped to the first vertex (and we have ≥3
+  // points), close the polygon — this is the snap-aware close path.
+  if (drawingPoints.length >= 3 && drawingSnapHit) {
+    const fx = drawingPoints[0][0], fy = drawingPoints[0][1];
+    if (drawingSnapHit[0] === fx && drawingSnapHit[1] === fy) {
+      finalizeDrawing();
+      return;
+    }
+  }
+  // Backstop: also close on a near-miss click within 8 device px of the first
+  // vertex (catches clicks that didn't quite trigger snap).
+  if (drawingPoints.length >= 3) {
+    const distDev = clientToPdfPointDistDev(clientX, clientY, drawingPoints[0]);
+    if (distDev <= 8 * dpr) {
+      finalizeDrawing();
+      return;
+    }
+  }
+  // Otherwise place a vertex at the (possibly snapped) cursor position.
+  const p = drawingSnapHit ? drawingSnapHit.slice() : clientToPdf(clientX, clientY);
+  if (!p) return;
+  drawingPoints.push(p);
+  renderStatusBar();
+  requestDraw();
+}
+
+function finalizeDrawing() {
+  if (!drawingMode || !drawingTargetEntry) return;
+  if (drawingPoints.length < 3) return;
+  // Build a closed cmds array from the accumulated vertices.
+  const cmds = [['M', drawingPoints[0][0], drawingPoints[0][1]]];
+  for (let i = 1; i < drawingPoints.length; i++) {
+    cmds.push(['L', drawingPoints[i][0], drawingPoints[i][1]]);
+  }
+  cmds.push(['Z']);
+  // Replace the target's cmds across all artboard copies; remember originals so
+  // REJECT can restore.
+  const entry = drawingTargetEntry;
+  const originalCmdsPerItem = entry.pathItems.map(p => p.cmds.slice());
+  for (const p of entry.pathItems) p.cmds = cmds.map(c => c.slice());
+  const savedHit = applyHitTestPreview(entry, 'redraw');
+  pendingCorrection = {
+    type: 'redraw',
+    pathItems: entry.pathItems,
+    key: entry.key,
+    originalCmdsPerItem,
+    newCmds: cmds,
+    savedHit,
+  };
+  drawingMode = false;
+  drawingTargetEntry = null;
+  drawingPoints = [];
+  drawingCursorPdf = null;
+  drawingSnapHit = null;
+  drawingSnapCandidates = [];
+  canvas.style.cursor = 'grab';
+  renderStatusBar();
+  requestDraw();
+}
+
+function rejectCorrection() {
+  discardPendingCorrection();
+  renderStatusBar();
+  requestDraw();
+}
+
+function acceptCorrection() {
+  if (!pendingCorrection) return;
+  const { type, key, pathItems, newCmds, savedHit } = pendingCorrection;
+  pendingCorrection = null;
+  commitHitTestPreview(savedHit, type);
+  // For `delete`, actually remove the matching paths from layerData.paths now
+  // (preview state didn't touch them). For `close` and `redraw`, cmds were
+  // already mutated during preview.
+  if (type === 'delete' && layerData) {
+    const removeSet = new Set(pathItems);
+    layerData.paths = layerData.paths.filter(p => !removeSet.has(p));
+  }
+  const persistType =
+    type === 'delete' ? 'delete_polygon' :
+    type === 'redraw' ? 'redraw_polygon' :
+    'close_polygon';
+  const payload = { type: persistType, polygonKey: key };
+  if (type === 'redraw') payload.newCmds = newCmds;
+  fetch('/corrections', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  }).then(r => {
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+  }).catch(err => {
+    console.warn('Failed to persist correction (local change kept):', err);
+  });
+  // Drop the just-closed entry from the navigation list.
+  unclosedList.splice(currentUnclosedIdx, 1);
+  if (unclosedList.length === 0) {
+    interactiveMode = false;
+  } else {
+    if (currentUnclosedIdx >= unclosedList.length) currentUnclosedIdx = unclosedList.length - 1;
+    zoomToBbox(unclosedList[currentUnclosedIdx].bbox);
+  }
+  renderStatusBar();
+  requestDraw();
+}
+
+function renderStatusBar() {
+  const bar = document.getElementById('status-bar');
+  if (!bar) return;
+  if (!interactiveMode && unclosedList.length === 0) {
+    bar.style.display = 'none';
+    bar.textContent = '';
+    return;
+  }
+  bar.style.display = 'block';
+  bar.textContent = '';
+  const mkBtn = (label, onClick, opts = {}) => {
+    const b = document.createElement('button');
+    b.textContent = label;
+    if (opts.disabled) b.disabled = true;
+    if (opts.title) b.title = opts.title;
+    b.addEventListener('click', onClick);
+    bar.appendChild(b);
+    return b;
+  };
+  if (!interactiveMode) {
+    const span = document.createElement('span');
+    const n = unclosedList.length;
+    span.textContent = `${n} unclosed polygon${n === 1 ? '' : 's'}`;
+    bar.appendChild(span);
+    mkBtn('FIX', enterInteractiveMode);
+    return;
+  }
+  // While drawing a replacement polygon: show progress + cancel.
+  if (drawingMode) {
+    const span = document.createElement('span');
+    const n = drawingPoints.length;
+    const hint = n < 3
+      ? `Drawing: ${n} point${n === 1 ? '' : 's'} — click to add (need ≥3)`
+      : `Drawing: ${n} points — click first vertex or press Enter to close · Esc to cancel`;
+    span.textContent = hint;
+    bar.appendChild(span);
+    mkBtn('CANCEL', cancelDrawing);
+    return;
+  }
+  // Interactive (no drawing, no preview yet, or preview pending)
+  const counter = document.createElement('span');
+  counter.textContent = `Polygon ${currentUnclosedIdx + 1} of ${unclosedList.length}`;
+  bar.appendChild(counter);
+  if (pendingCorrection) {
+    mkBtn('ACCEPT', acceptCorrection);
+    mkBtn('REJECT', rejectCorrection);
+  } else {
+    mkBtn('PREVIOUS', () => goToUnclosed(currentUnclosedIdx - 1), { disabled: currentUnclosedIdx === 0 });
+    mkBtn('CLOSE AUTOMATICALLY', startCloseProposal);
+    mkBtn('DELETE', startDeleteProposal);
+    mkBtn('REDRAW', startRedrawProposal);
+    mkBtn('NEXT', () => goToUnclosed(currentUnclosedIdx + 1), { disabled: currentUnclosedIdx >= unclosedList.length - 1 });
+  }
+  const exit = mkBtn('✕', exitInteractiveMode, { title: 'Exit interactive mode' });
+  exit.style.marginLeft = '12px';
 }
 
 function buildPath2D(cmds) {
@@ -405,6 +914,7 @@ function updateHoverFromCursor() {
   let foundIdx = -1;
   for (let i = 0; i < campOutlines.length; i++) {
     const c = campOutlines[i];
+    if (c.previewHidden) continue;
     if (px < c.bbox[0] || px > c.bbox[2] || py < c.bbox[1] || py > c.bbox[3]) continue;
     if (ctx.isPointInPath(c.path, px, py)) { foundIdx = i; break; }
   }
@@ -440,6 +950,7 @@ function draw() {
     ctx.fillStyle = 'rgba(255, 105, 180, 0.35)';
     for (const co of campOutlines) {
       if (co.matched) continue;
+      if (co.previewHidden) continue; // pending-delete preview
       ctx.fill(co.path);
     }
   }
@@ -453,26 +964,49 @@ function draw() {
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
 
-  // Pass 1: everything except unclosed Camp Outlines, in thin black.
+  const previewSet = pendingCorrection ? new Set(pendingCorrection.pathItems) : null;
+
+  // Pass 1: everything except unclosed Camp Outlines and the preview, in thin black.
   ctx.strokeStyle = '#000';
   ctx.lineWidth = dpr / s; // ≈ 1 CSS pixel regardless of zoom
   ctx.beginPath();
   for (const item of paths) {
     if (isUnclosedCampOutline(item)) continue;
+    if (previewSet && previewSet.has(item)) continue;
     addCmdsToCurrentPath(item.cmds);
   }
   ctx.stroke();
 
   // Pass 2: unclosed Camp Outline polygons in red, double-width — so the artist's
-  // missing closePath stands out at a glance.
+  // missing closePath stands out at a glance. Skip preview items; pass 3 styles them.
   ctx.strokeStyle = '#FF0000';
   ctx.lineWidth = (dpr / s) * 2;
   ctx.beginPath();
   for (const item of paths) {
     if (!isUnclosedCampOutline(item)) continue;
+    if (previewSet && previewSet.has(item)) continue;
     addCmdsToCurrentPath(item.cmds);
   }
   ctx.stroke();
+
+  // Pass 3: pending correction preview. Drawn last so it's clearly the
+  // user's pending change rather than current geometry.
+  // - close: solid green double-width (showing the proposed Z-closure)
+  // - delete: dashed gray double-width (showing what would be removed)
+  if (previewSet) {
+    if (pendingCorrection.type === 'delete') {
+      ctx.strokeStyle = '#888';
+      ctx.lineWidth = (dpr / s) * 2;
+      ctx.setLineDash([(dpr / s) * 8, (dpr / s) * 4]);
+    } else {
+      ctx.strokeStyle = '#00B000';
+      ctx.lineWidth = (dpr / s) * 2;
+    }
+    ctx.beginPath();
+    for (const item of pendingCorrection.pathItems) addCmdsToCurrentPath(item.cmds);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
 
   // Text labels in device-pixel space.
   ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -517,6 +1051,71 @@ function draw() {
     ctx.fillStyle = '#000';
     ctx.fillText(hoveredName, boxX + boxW - padX, boxY + boxH - padY);
   }
+
+  // Drawing-mode HUD: in-progress polygon overlay in device-pixel space.
+  if (drawingMode && drawingPoints.length > 0) {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    const sx = view.scale, ttx = view.tx, tty = view.ty, H = layerData.height;
+    const toDev = ([x, y]) => [ttx + sx * x, tty + sx * (H - y)];
+
+    // Solid blue polyline through the points placed so far.
+    ctx.strokeStyle = '#0066ff';
+    ctx.lineWidth = 2 * dpr;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    {
+      const [x0, y0] = toDev(drawingPoints[0]);
+      ctx.moveTo(x0, y0);
+      for (let i = 1; i < drawingPoints.length; i++) {
+        const [x, y] = toDev(drawingPoints[i]);
+        ctx.lineTo(x, y);
+      }
+    }
+    ctx.stroke();
+
+    // Dashed rubber-band from last point to current cursor position.
+    if (drawingCursorPdf) {
+      const [lx, ly] = toDev(drawingPoints[drawingPoints.length - 1]);
+      const [cx2, cy2] = toDev(drawingCursorPdf);
+      ctx.setLineDash([6 * dpr, 4 * dpr]);
+      ctx.beginPath();
+      ctx.moveTo(lx, ly);
+      ctx.lineTo(cx2, cy2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // Vertex markers — first vertex slightly larger, with a ring once we have
+    // enough points to close, so the user knows where the click target is.
+    ctx.fillStyle = '#0066ff';
+    for (let i = 0; i < drawingPoints.length; i++) {
+      const [px, py] = toDev(drawingPoints[i]);
+      const r = (i === 0 ? 4.5 : 3) * dpr;
+      ctx.beginPath();
+      ctx.arc(px, py, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    if (drawingPoints.length >= 3) {
+      const [fx, fy] = toDev(drawingPoints[0]);
+      ctx.strokeStyle = '#0066ff';
+      ctx.lineWidth = 1.5 * dpr;
+      ctx.beginPath();
+      ctx.arc(fx, fy, 8 * dpr, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // Snap-target indicator — orange ring at the snap point so the user can
+    // see "this click will land on this vertex" before committing.
+    if (drawingSnapHit) {
+      const [sxd, syd] = toDev(drawingSnapHit);
+      ctx.strokeStyle = '#ff8800';
+      ctx.lineWidth = 2 * dpr;
+      ctx.beginPath();
+      ctx.arc(sxd, syd, 7 * dpr, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
 }
 
 // Zoom about a device-space point, preserving the PDF coord under that point.
@@ -538,34 +1137,58 @@ canvas.addEventListener('wheel', (e) => {
   zoomAt(e.clientX * dpr, e.clientY * dpr, factor);
 }, { passive: false });
 
-// Drag-to-pan
+// Drag-to-pan, with click-vs-drag detection so drawing-mode can use clicks
+// to add vertices while still allowing the user to pan around mid-draw.
 let dragging = false;
 let dragLastX = 0, dragLastY = 0;
+let dragStartX = 0, dragStartY = 0;
+const CLICK_MOVE_THRESHOLD = 4; // CSS pixels; below this we treat mouseup as a click
+
 canvas.addEventListener('mousedown', (e) => {
   if (e.button !== 0) return;
   dragging = true;
   dragLastX = e.clientX;
   dragLastY = e.clientY;
-  canvas.style.cursor = 'grabbing';
+  dragStartX = e.clientX;
+  dragStartY = e.clientY;
+  canvas.style.cursor = drawingMode ? 'crosshair' : 'grabbing';
 });
 window.addEventListener('mousemove', (e) => {
   lastClientX = e.clientX;
   lastClientY = e.clientY;
+  if (drawingMode && layerData) {
+    const raw = deviceToPdf(e.clientX * dpr, e.clientY * dpr);
+    const snap = findSnapPoint(raw[0], raw[1]);
+    if (snap) {
+      drawingCursorPdf = snap;
+      drawingSnapHit = snap;
+    } else {
+      drawingCursorPdf = raw;
+      drawingSnapHit = null;
+    }
+    requestDraw();
+  }
   if (dragging) {
     view.tx += (e.clientX - dragLastX) * dpr;
     view.ty += (e.clientY - dragLastY) * dpr;
     dragLastX = e.clientX;
     dragLastY = e.clientY;
     requestDraw();
-  } else {
+  } else if (!drawingMode) {
     updateHoverFromCursor();
   }
 });
-window.addEventListener('mouseup', () => {
+window.addEventListener('mouseup', (e) => {
   if (!dragging) return;
   dragging = false;
-  canvas.style.cursor = 'grab';
-  updateHoverFromCursor();
+  const totalMove = Math.abs(e.clientX - dragStartX) + Math.abs(e.clientY - dragStartY);
+  if (drawingMode) {
+    canvas.style.cursor = 'crosshair';
+    if (totalMove < CLICK_MOVE_THRESHOLD) handleDrawingClick(e.clientX, e.clientY);
+  } else {
+    canvas.style.cursor = 'grab';
+    updateHoverFromCursor();
+  }
 });
 canvas.addEventListener('mouseleave', () => {
   if (hoveredIdx !== -1) {
@@ -639,6 +1262,18 @@ function onResize() {
 window.addEventListener('resize', onResize);
 
 window.addEventListener('keydown', (e) => {
+  if (drawingMode) {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (drawingPoints.length >= 3) finalizeDrawing();
+      return;
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      cancelDrawing();
+      return;
+    }
+  }
   if (e.key === '0' || e.key.toLowerCase() === 'f') {
     fitToWindow();
     updateHoverFromCursor();
@@ -652,18 +1287,23 @@ sizeCanvas();
 Promise.all([
   fetch('/layers.json').then(r => r.json()),
   fetch('/camps.json').then(r => r.json()).catch(() => []),
-]).then(([d, names]) => {
+  fetch('/corrections.json').then(r => r.json()).catch(() => ({ corrections: [] })),
+]).then(([d, names, correctionsDoc]) => {
   layerData = d;
   for (const n of (Array.isArray(names) ? names : [])) {
     const k = normalizeName(n);
     if (k && !canonicalByKey.has(k)) canonicalByKey.set(k, n);
   }
+  // Apply persisted corrections to the in-memory layerData BEFORE buildHitTest /
+  // unclosed-list / name precompute so all downstream logic sees the corrected geometry.
+  applyCorrections(layerData, (correctionsDoc && correctionsDoc.corrections) || []);
   buildHitTest();
   buildCallouts();
-  const unclosed = layerData.paths.filter(isUnclosedCampOutline).length;
-  if (unclosed) console.log(`Unclosed camp outlines (drawn red): ${unclosed}`);
+  buildUnclosedList();
+  if (unclosedList.length) console.log(`Unclosed camp outlines (drawn red): ${unclosedList.length}`);
   precomputeNames();
   fitToWindow();
+  renderStatusBar();
   requestDraw();
 }).catch(err => {
   console.error('Failed to load layers:', err);

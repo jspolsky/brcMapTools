@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { extractLayers } from './extract.js';
@@ -35,6 +35,18 @@ try {
   console.warn(`Could not load camps.json (${err.message}); name matching disabled`);
 }
 
+const CORRECTIONS_PATH = path.join(__dirname, '2025', 'corrections.json');
+let correctionsData = { version: 1, corrections: [] };
+try {
+  const parsed = JSON.parse(readFileSync(CORRECTIONS_PATH, 'utf8'));
+  if (parsed && Array.isArray(parsed.corrections)) {
+    correctionsData = { version: parsed.version || 1, corrections: parsed.corrections };
+    console.log(`Loaded ${correctionsData.corrections.length} corrections from corrections.json`);
+  }
+} catch (err) {
+  if (err.code !== 'ENOENT') console.warn(`Could not load corrections.json (${err.message}); starting empty`);
+}
+
 const html = `<!doctype html>
 <html lang="en">
 <head>
@@ -43,10 +55,31 @@ const html = `<!doctype html>
 <style>
   html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #fff; }
   canvas { display: block; }
+  #status-bar {
+    position: absolute;
+    bottom: 16px;
+    left: 16px;
+    background: rgba(255,255,255,0.92);
+    border: 1px solid rgba(0,0,0,0.2);
+    border-radius: 4px;
+    padding: 8px 12px;
+    font: 12px sans-serif;
+    display: none;
+    user-select: none;
+  }
+  #status-bar > * { vertical-align: middle; }
+  #status-bar button {
+    margin-left: 6px;
+    font: inherit;
+    padding: 2px 8px;
+    cursor: pointer;
+  }
+  #status-bar button:disabled { cursor: default; opacity: 0.5; }
 </style>
 </head>
 <body>
   <canvas id="map"></canvas>
+  <div id="status-bar"></div>
   <script src="/app.js"></script>
 </body>
 </html>`;
@@ -65,6 +98,34 @@ const server = http.createServer((req, res) => {
   } else if (url === '/camps.json') {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(campsJson);
+  } else if (url === '/corrections.json') {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify(correctionsData));
+  } else if (url === '/corrections' && req.method === 'POST') {
+    let body = '';
+    req.on('data', chunk => { body += chunk; if (body.length > 1e6) req.destroy(); });
+    req.on('end', () => {
+      let parsed;
+      try { parsed = JSON.parse(body); }
+      catch (err) {
+        res.writeHead(400, { 'Content-Type': 'text/plain' }); res.end('Invalid JSON'); return;
+      }
+      if (!parsed || typeof parsed !== 'object' || typeof parsed.type !== 'string') {
+        res.writeHead(400, { 'Content-Type': 'text/plain' }); res.end('Bad correction format'); return;
+      }
+      correctionsData.corrections.push(parsed);
+      try {
+        const tmp = CORRECTIONS_PATH + '.tmp';
+        writeFileSync(tmp, JSON.stringify(correctionsData, null, 2));
+        renameSync(tmp, CORRECTIONS_PATH);
+      } catch (err) {
+        console.warn('Failed to write corrections.json:', err.message);
+        res.writeHead(500, { 'Content-Type': 'text/plain' }); res.end('Could not write file'); return;
+      }
+      console.log(`Correction added (${parsed.type}); total ${correctionsData.corrections.length}`);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ count: correctionsData.corrections.length }));
+    });
   } else {
     res.writeHead(404, { 'Content-Type': 'text/plain' });
     res.end('Not found');
