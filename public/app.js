@@ -90,6 +90,22 @@ const SCALE_RINGS = [
   [5730, 50], // K (Kilgore)
 ];
 
+// Radial streets, as { hour, widthFt, fromFt, toFt }. Two sets:
+//   - clockface-numbered avenues every half hour from 2:00 to 10:00 inclusive,
+//     40' wide, running from Esplanade inner (2480') to Kilgore outer (5780');
+//   - Community Paths between Farmer and Kilgore at 3:45 / 4:15 / 4:45 / 5:15 /
+//     6:45 / 7:15 / 7:45 / 8:15, 20' wide.
+const SCALE_RADIALS = (() => {
+  const arr = [];
+  for (let h = 2; h <= 10 + 1e-9; h += 0.5) {
+    arr.push({ hour: h, widthFt: 40, fromFt: 2480, toFt: 5780 });
+  }
+  for (const h of [3.75, 4.25, 4.75, 5.25, 6.75, 7.25, 7.75, 8.25]) {
+    arr.push({ hour: h, widthFt: 20, fromFt: 4560, toFt: 5730 });
+  }
+  return arr;
+})();
+
 // Geographic location of the Golden Spike. Persisted as a `spike_lat_lon`
 // correction once the user enters it. Prompted as the third calibration step
 // after the spike location and map scale are both set.
@@ -538,12 +554,13 @@ function applyMapScale(corrections) {
   }
 }
 
+// Empirically-determined starting point — close enough that the user usually
+// only needs fine refinements once the rings are visible.
+const DEFAULT_UNITS_PER_FOOT = 0.35814710758352436;
+
 function startScaleAdjust() {
   scaleMode = 'adjusting';
-  // Seed with a reasonable initial guess: BRC outer diameter is ~8160 ft;
-  // assume the city occupies roughly half the PDF page width.
-  if (!mapScale && layerData) mapScale = layerData.width / 16000;
-  if (!mapScale) mapScale = 1;
+  if (!mapScale) mapScale = DEFAULT_UNITS_PER_FOOT;
   scaleStep = 0.1;
   renderStatusBar();
   requestDraw();
@@ -1830,17 +1847,21 @@ function drawGoldenSpikeGuides(mxDev, myDev) {
   ctx.stroke();
 }
 
-// Render the six BRC ring streets as translucent green annular sectors
-// spanning clock hours 2:00 → 10:00 (the populated arc). PDF space; +Y is up.
+// Render BRC streets — concentric rings as annular sectors, plus radial
+// avenues / Community Paths as oriented rectangles — into a single translucent
+// green fill. All subpaths share the same winding direction (clockwise in math
+// Y-up) so the nonzero fill rule keeps overlaps uniformly translucent.
 function drawScaleRings() {
   const cx = goldenSpike.x, cy = goldenSpike.y;
   const u = mapScale;
-  const N = 120; // segments per arc — plenty smooth at any reasonable zoom
+  const N = 120; // arc segments — plenty smooth at any reasonable zoom
   ctx.fillStyle = 'rgba(0, 200, 0, 0.35)';
+  ctx.beginPath();
+
+  // Annular sectors: outer arc 2:00 → 10:00 (CW in math Y-up) then inner arc back.
   for (const [innerFt, widthFt] of SCALE_RINGS) {
     const r1 = innerFt * u;
     const r2 = (innerFt + widthFt) * u;
-    ctx.beginPath();
     for (let i = 0; i <= N; i++) {
       const h = 2 + 8 * (i / N);
       const a = h * Math.PI / 6;
@@ -1854,8 +1875,27 @@ function drawScaleRings() {
       ctx.lineTo(cx + r1 * Math.sin(a), cy + r1 * Math.cos(a));
     }
     ctx.closePath();
-    ctx.fill();
   }
+
+  // Radial rectangles: traverse inner+perp → inner−perp → outer−perp → outer+perp
+  // which is CW in math Y-up, matching the annular sectors so overlaps stay
+  // filled (rather than carved out) under the nonzero rule.
+  for (const { hour, widthFt, fromFt, toFt } of SCALE_RADIALS) {
+    const a = hour * Math.PI / 6;
+    const sx = Math.sin(a), sy = Math.cos(a);
+    const px = Math.cos(a), py = -Math.sin(a);
+    const hw = (widthFt * u) / 2;
+    const r1 = fromFt * u, r2 = toFt * u;
+    const ix = cx + r1 * sx, iy = cy + r1 * sy;
+    const ox = cx + r2 * sx, oy = cy + r2 * sy;
+    ctx.moveTo(ix + px * hw, iy + py * hw);
+    ctx.lineTo(ix - px * hw, iy - py * hw);
+    ctx.lineTo(ox - px * hw, oy - py * hw);
+    ctx.lineTo(ox + px * hw, oy + py * hw);
+    ctx.closePath();
+  }
+
+  ctx.fill();
 }
 
 // Scale bar at bottom-center. Width snaps to a 1/2/5 × 10^n number of feet
