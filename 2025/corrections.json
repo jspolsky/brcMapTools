@@ -77,10 +77,6 @@
       ]
     },
     {
-      "type": "map_scale",
-      "unitsPerFoot": 0.35831912396709753
-    },
-    {
       "type": "spike_lat_lon",
       "lat": 40.786958,
       "lon": -119.202994
@@ -427,6 +423,10 @@
           "Z"
         ]
       ]
+    },
+    {
+      "type": "map_scale",
+      "unitsPerFoot": 0.3581865759129539
     }
   ]
 }

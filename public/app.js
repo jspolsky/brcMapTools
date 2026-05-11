@@ -69,15 +69,25 @@ let mapScale = null;               // PDF units per foot, null until calibrated
 let scaleMode = null;              // null | 'prompt' | 'adjusting'
 let scaleStep = 0.1;               // fractional step (10% by default; < / > refine / coarsen)
 
-// BRC concentric streets, as [inner-edge-from-spike, width] in feet. Esplanade
-// centerline is at 2500'; thereafter widths and inter-street gaps from spec.
+// BRC concentric streets, as [inner-edge-from-spike, width] in feet.
+// Spec: Esplanade centerline at 2500'; Esplanade→Atwood block is 400' deep;
+// Atwood→Ishiguro blocks are 250' (except the Ellison↔Farmer mid-city double
+// block at 450'); Ishiguro→Kilgore blocks are 150'. Esplanade and Ellison are
+// 40' wide; Kilgore is 50'; all other annular streets are 30'.
+// Cross-check: Kilgore centerline at 5755' → 11,510' diameter, matching spec.
 const SCALE_RINGS = [
   [2480, 40], // Esplanade
-  [2920, 30], // A
+  [2920, 30], // A (Atwood)
   [3200, 30], // B
   [3480, 30], // C
   [3760, 30], // D
-  [4040, 40], // E
+  [4040, 40], // E (Ellison)
+  [4530, 30], // F (Farmer)
+  [4810, 30], // G
+  [5090, 30], // H
+  [5370, 30], // I (Ishiguro)
+  [5550, 30], // J
+  [5730, 50], // K (Kilgore)
 ];
 
 // Geographic location of the Golden Spike. Persisted as a `spike_lat_lon`
