@@ -49,6 +49,18 @@ const SNAP_THRESHOLD_PX = 5;       // device pixels
 let addPolygonsStepDone = false;
 let polygonsAddedThisSession = 0;
 
+// Golden Spike state. Persisted as a `golden_spike` correction with
+// { type, point: [x, y] }. If none present on load, prompt the user before
+// any other interactive step.
+let goldenSpike = null;            // { x, y } in PDF user space (the saved location)
+let goldenSpikeMode = null;        // null | 'prompt' | 'picking' | 'pending'
+let goldenSpikePending = null;     // { x, y } picked point waiting for accept/reject
+
+// Custom cursor used during golden-spike picking — small hollow circle so the
+// three bold red rays drawn from the cursor visibly converge on its center.
+const CIRCLE_CURSOR_SVG = "<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'><circle cx='8' cy='8' r='6' fill='none' stroke='black' stroke-width='1.2'/></svg>";
+const CIRCLE_CURSOR = `url("data:image/svg+xml;utf8,${CIRCLE_CURSOR_SVG}") 8 8, crosshair`;
+
 function normalizeName(s) {
   return String(s)
     .toLowerCase()
@@ -413,6 +425,71 @@ function buildUnmatchedList() {
   );
 }
 
+// Apply golden_spike corrections. Iterates in document order so the latest
+// recorded location wins (the user can re-determine the spike).
+function applyGoldenSpike(corrections) {
+  if (!Array.isArray(corrections)) return;
+  for (const c of corrections) {
+    if (!c || c.type !== 'golden_spike') continue;
+    if (!Array.isArray(c.point) || c.point.length !== 2) continue;
+    const [x, y] = c.point;
+    if (!isFinite(x) || !isFinite(y)) continue;
+    goldenSpike = { x, y };
+  }
+}
+
+function startGoldenSpikePick() {
+  goldenSpikeMode = 'picking';
+  goldenSpikePending = null;
+  canvas.style.cursor = CIRCLE_CURSOR;
+  renderStatusBar();
+  requestDraw();
+}
+
+// SKIP just dismisses for this session — nothing persisted, so the prompt
+// reappears next load until the user accepts a location.
+function skipGoldenSpike() {
+  goldenSpikeMode = null;
+  canvas.style.cursor = 'grab';
+  renderStatusBar();
+  requestDraw();
+}
+
+function proposeGoldenSpike() {
+  if (goldenSpikeMode !== 'picking' || !layerData) return;
+  const [x, y] = deviceToPdf(lastClientX * dpr, lastClientY * dpr);
+  goldenSpikePending = { x, y };
+  goldenSpikeMode = 'pending';
+  canvas.style.cursor = 'grab';
+  renderStatusBar();
+  requestDraw();
+}
+
+function acceptGoldenSpike() {
+  if (goldenSpikeMode !== 'pending' || !goldenSpikePending) return;
+  goldenSpike = goldenSpikePending;
+  goldenSpikePending = null;
+  goldenSpikeMode = null;
+  fetch('/corrections', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ type: 'golden_spike', point: [goldenSpike.x, goldenSpike.y] }),
+  }).then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); })
+    .catch(err => console.warn('Failed to persist golden_spike (local change kept):', err));
+  renderStatusBar();
+  requestDraw();
+}
+
+// REJECT returns the user to picking mode so they can try again.
+function rejectGoldenSpike() {
+  if (goldenSpikeMode !== 'pending') return;
+  goldenSpikePending = null;
+  goldenSpikeMode = 'picking';
+  canvas.style.cursor = CIRCLE_CURSOR;
+  renderStatusBar();
+  requestDraw();
+}
+
 // Apply name_override corrections to campOutlines. Runs after precomputeNames
 // so the override has the last word over the auto-extracted name.
 function applyNameOverrides(corrections) {
@@ -758,6 +835,33 @@ function renderStatusBar() {
     bar.appendChild(b);
     return b;
   };
+
+  // Golden Spike flow — gates every other interactive step on first load.
+  if (goldenSpikeMode === 'prompt') {
+    bar.style.display = 'block';
+    const span = document.createElement('span');
+    span.textContent = 'Golden Spike not determined. Set now?';
+    bar.appendChild(span);
+    mkBtn('YES', startGoldenSpikePick);
+    mkBtn('SKIP', skipGoldenSpike);
+    return;
+  }
+  if (goldenSpikeMode === 'picking') {
+    bar.style.display = 'block';
+    const span = document.createElement('span');
+    span.textContent = 'Point to the Golden Spike and hit enter';
+    bar.appendChild(span);
+    return;
+  }
+  if (goldenSpikeMode === 'pending') {
+    bar.style.display = 'block';
+    const span = document.createElement('span');
+    span.textContent = 'Set Golden Spike here?';
+    bar.appendChild(span);
+    mkBtn('ACCEPT', acceptGoldenSpike);
+    mkBtn('REJECT', rejectGoldenSpike);
+    return;
+  }
 
   // Drawing in progress (REDRAW or ADD) — shared UI.
   if (drawingMode) {
@@ -1448,6 +1552,70 @@ function draw() {
       ctx.stroke();
     }
   }
+
+  // Golden Spike overlay (always device-pixel space, drawn last so it sits on
+  // top). Picking mode draws clock-face alignment guides from the cursor; an
+  // existing or pending location draws a large +.
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  if (goldenSpikeMode === 'picking') {
+    drawGoldenSpikeGuides(lastClientX * dpr, lastClientY * dpr);
+  } else if (goldenSpikeMode === 'pending' && goldenSpikePending) {
+    // Keep the radials visible during accept/reject, anchored at the proposal.
+    const devX = view.tx + view.scale * goldenSpikePending.x;
+    const devY = view.ty + view.scale * (layerData.height - goldenSpikePending.y);
+    drawGoldenSpikeGuides(devX, devY);
+  }
+  if (goldenSpike) drawGoldenSpikeCross(goldenSpike.x, goldenSpike.y, '#E00000');
+  if (goldenSpikePending) drawGoldenSpikeCross(goldenSpikePending.x, goldenSpikePending.y, '#00B000');
+}
+
+// Clock-face alignment guides. Half-hour radials in the range 2:00–10:00
+// inclusive (light red), with 3/6/9 o'clock drawn bolder in saturated red —
+// those are the cardinal BRC street axes the spike should sit on.
+function drawGoldenSpikeGuides(mxDev, myDev) {
+  const len = canvas.width + canvas.height; // overshoots either edge
+  ctx.lineCap = 'butt';
+  ctx.lineJoin = 'miter';
+
+  ctx.strokeStyle = '#FFB0B0';
+  ctx.lineWidth = 1 * dpr;
+  ctx.beginPath();
+  for (let i = 4; i <= 20; i++) {       // i/2 = clock hour, 4 = 2:00, 20 = 10:00
+    const h = i / 2;
+    if (h === 3 || h === 6 || h === 9) continue;
+    const a = h * Math.PI / 6;
+    const dx = Math.sin(a), dy = -Math.cos(a);
+    ctx.moveTo(mxDev, myDev);
+    ctx.lineTo(mxDev + dx * len, myDev + dy * len);
+  }
+  ctx.stroke();
+
+  ctx.strokeStyle = '#E00000';
+  ctx.lineWidth = 1 * dpr;
+  ctx.beginPath();
+  for (const h of [3, 6, 9]) {
+    const a = h * Math.PI / 6;
+    const dx = Math.sin(a), dy = -Math.cos(a);
+    ctx.moveTo(mxDev, myDev);
+    ctx.lineTo(mxDev + dx * len, myDev + dy * len);
+  }
+  ctx.stroke();
+}
+
+function drawGoldenSpikeCross(pdfX, pdfY, color) {
+  if (!layerData) return;
+  const devX = view.tx + view.scale * pdfX;
+  const devY = view.ty + view.scale * (layerData.height - pdfY);
+  const armPx = 30 * dpr;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 2 * dpr;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(devX - armPx, devY);
+  ctx.lineTo(devX + armPx, devY);
+  ctx.moveTo(devX, devY - armPx);
+  ctx.lineTo(devX, devY + armPx);
+  ctx.stroke();
 }
 
 // Zoom about a device-space point, preserving the PDF coord under that point.
@@ -1483,11 +1651,14 @@ canvas.addEventListener('mousedown', (e) => {
   dragLastY = e.clientY;
   dragStartX = e.clientX;
   dragStartY = e.clientY;
-  canvas.style.cursor = drawingMode ? 'crosshair' : 'grabbing';
+  canvas.style.cursor = drawingMode
+    ? 'crosshair'
+    : (goldenSpikeMode === 'picking' ? CIRCLE_CURSOR : 'grabbing');
 });
 window.addEventListener('mousemove', (e) => {
   lastClientX = e.clientX;
   lastClientY = e.clientY;
+  if (goldenSpikeMode === 'picking') requestDraw();
   if (drawingMode && layerData) {
     const raw = deviceToPdf(e.clientX * dpr, e.clientY * dpr);
     const snap = findSnapPoint(raw[0], raw[1]);
@@ -1518,7 +1689,7 @@ window.addEventListener('mouseup', (e) => {
     canvas.style.cursor = 'crosshair';
     if (totalMove < CLICK_MOVE_THRESHOLD) handleDrawingClick(e.clientX, e.clientY);
   } else {
-    canvas.style.cursor = 'grab';
+    canvas.style.cursor = goldenSpikeMode === 'picking' ? CIRCLE_CURSOR : 'grab';
     updateHoverFromCursor();
   }
 });
@@ -1594,6 +1765,11 @@ function onResize() {
 window.addEventListener('resize', onResize);
 
 window.addEventListener('keydown', (e) => {
+  if (goldenSpikeMode === 'picking' && e.key === 'Enter') {
+    e.preventDefault();
+    proposeGoldenSpike();
+    return;
+  }
   if (drawingMode) {
     if (e.key === 'Enter') {
       e.preventDefault();
@@ -1641,6 +1817,8 @@ Promise.all([
   if (unclosedList.length) console.log(`Unclosed camp outlines (drawn red): ${unclosedList.length}`);
   precomputeNames();
   applyNameOverrides(corrections);
+  applyGoldenSpike(corrections);
+  if (!goldenSpike) goldenSpikeMode = 'prompt';
   buildUnmatchedList();
   if (unmatchedList.length) console.log(`Unmatched camps: ${unmatchedList.length}`);
   fitToWindow();

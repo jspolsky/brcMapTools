@@ -101,6 +101,13 @@
       "type": "name_override",
       "polygonKey": "1451,5697,1585,5821",
       "name": "Zendo Pod"
+    },
+    {
+      "type": "golden_spike",
+      "point": [
+        2156.6026037632337,
+        2366.106505893384
+      ]
     }
   ]
 }
