@@ -80,6 +80,13 @@ const SCALE_RINGS = [
   [4040, 40], // E
 ];
 
+// Geographic location of the Golden Spike. Persisted as a `spike_lat_lon`
+// correction once the user enters it. Prompted as the third calibration step
+// after the spike location and map scale are both set.
+let spikeLatLon = null;            // { lat, lon } in decimal degrees, null until entered
+let latLonMode = null;             // null | 'entering'
+let latLonInput = '';              // current text in the input field
+
 function normalizeName(s) {
   return String(s)
     .toLowerCase()
@@ -547,6 +554,8 @@ function acceptScale() {
     body: JSON.stringify({ type: 'map_scale', unitsPerFoot: mapScale }),
   }).then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); })
     .catch(err => console.warn('Failed to persist map_scale (local change kept):', err));
+  // Third calibration step: geographic location of the spike.
+  if (!spikeLatLon) latLonMode = 'entering';
   renderStatusBar();
   requestDraw();
 }
@@ -558,6 +567,66 @@ function bumpScale(direction) {
   else               mapScale = mapScale / (1 + scaleStep);
   renderStatusBar();
   requestDraw();
+}
+
+function applySpikeLatLon(corrections) {
+  if (!Array.isArray(corrections)) return;
+  for (const c of corrections) {
+    if (!c || c.type !== 'spike_lat_lon') continue;
+    const lat = Number(c.lat), lon = Number(c.lon);
+    if (!isFinite(lat) || !isFinite(lon)) continue;
+    if (lat < -90 || lat > 90 || lon < -180 || lon > 180) continue;
+    spikeLatLon = { lat, lon };
+  }
+}
+
+// Parse "40.786958, -119.202994" (whitespace and sign permissive). Returns
+// { lat, lon } or null if the input doesn't look like a valid decimal pair.
+function parseLatLon(s) {
+  if (typeof s !== 'string') return null;
+  const parts = s.split(',').map(t => t.trim()).filter(Boolean);
+  if (parts.length !== 2) return null;
+  const lat = parseFloat(parts[0]);
+  const lon = parseFloat(parts[1]);
+  if (!isFinite(lat) || !isFinite(lon)) return null;
+  if (lat < -90 || lat > 90 || lon < -180 || lon > 180) return null;
+  return { lat, lon };
+}
+
+function startLatLonEntry() {
+  latLonMode = 'entering';
+  latLonInput = '';
+  renderStatusBar();
+}
+
+function skipLatLon() {
+  latLonMode = null;
+  renderStatusBar();
+}
+
+function acceptLatLon() {
+  if (latLonMode !== 'entering') return;
+  const parsed = parseLatLon(latLonInput);
+  if (!parsed) {
+    // Briefly flash the input as a rejection cue instead of an alert.
+    const el = document.getElementById('latlon-input');
+    if (el) {
+      el.style.background = '#fdd';
+      setTimeout(() => { if (el) el.style.background = ''; }, 400);
+      el.focus();
+    }
+    return;
+  }
+  spikeLatLon = parsed;
+  latLonMode = null;
+  latLonInput = '';
+  fetch('/corrections', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ type: 'spike_lat_lon', lat: parsed.lat, lon: parsed.lon }),
+  }).then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); })
+    .catch(err => console.warn('Failed to persist spike_lat_lon (local change kept):', err));
+  renderStatusBar();
 }
 
 function bumpScaleStep(direction) {
@@ -960,6 +1029,37 @@ function renderStatusBar() {
     span.textContent = `Scale: ${scaleTxt} u/ft  ·  step ${stepTxt}  ·  + / − adjust,  < / > step,  Enter to accept`;
     bar.appendChild(span);
     mkBtn('ACCEPT', acceptScale);
+    return;
+  }
+
+  if (latLonMode === 'entering') {
+    bar.style.display = 'block';
+    const span = document.createElement('span');
+    span.textContent = 'Golden Spike location (lat, lon):';
+    bar.appendChild(span);
+
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.id = 'latlon-input';
+    input.setAttribute('autocomplete', 'off');
+    input.placeholder = 'e.g. 40.786958, -119.202994';
+    input.value = latLonInput;
+    input.style.font = 'inherit';
+    input.style.padding = '2px 6px';
+    input.style.minWidth = '260px';
+    input.addEventListener('input', e => { latLonInput = e.target.value; });
+    input.addEventListener('keydown', e => {
+      if (e.key === 'Enter') { e.preventDefault(); acceptLatLon(); }
+    });
+    bar.appendChild(input);
+
+    mkBtn('SAVE', acceptLatLon);
+    mkBtn('SKIP', skipLatLon);
+
+    setTimeout(() => {
+      const el = document.getElementById('latlon-input');
+      if (el) el.focus();
+    }, 0);
     return;
   }
 
@@ -2023,8 +2123,10 @@ Promise.all([
   applyNameOverrides(corrections);
   applyGoldenSpike(corrections);
   applyMapScale(corrections);
+  applySpikeLatLon(corrections);
   if (!goldenSpike) goldenSpikeMode = 'prompt';
   else if (!mapScale) scaleMode = 'prompt';
+  else if (!spikeLatLon) latLonMode = 'entering';
   buildUnmatchedList();
   if (unmatchedList.length) console.log(`Unmatched camps: ${unmatchedList.length}`);
   fitToWindow();
