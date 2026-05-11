@@ -61,6 +61,25 @@ let goldenSpikePending = null;     // { x, y } picked point waiting for accept/r
 const CIRCLE_CURSOR_SVG = "<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'><circle cx='8' cy='8' r='6' fill='none' stroke='black' stroke-width='1.2'/></svg>";
 const CIRCLE_CURSOR = `url("data:image/svg+xml;utf8,${CIRCLE_CURSOR_SVG}") 8 8, crosshair`;
 
+// Map-scale calibration. `mapScale` is PDF user units per real-world foot,
+// persisted as a `map_scale` correction. Calibration runs after the golden
+// spike is set so we have a center for the BRC concentric streets used as
+// the visual reference.
+let mapScale = null;               // PDF units per foot, null until calibrated
+let scaleMode = null;              // null | 'prompt' | 'adjusting'
+let scaleStep = 0.1;               // fractional step (10% by default; < / > refine / coarsen)
+
+// BRC concentric streets, as [inner-edge-from-spike, width] in feet. Esplanade
+// centerline is at 2500'; thereafter widths and inter-street gaps from spec.
+const SCALE_RINGS = [
+  [2480, 40], // Esplanade
+  [2920, 30], // A
+  [3200, 30], // B
+  [3480, 30], // C
+  [3760, 30], // D
+  [4040, 40], // E
+];
+
 function normalizeName(s) {
   return String(s)
     .toLowerCase()
@@ -476,6 +495,8 @@ function acceptGoldenSpike() {
     body: JSON.stringify({ type: 'golden_spike', point: [goldenSpike.x, goldenSpike.y] }),
   }).then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); })
     .catch(err => console.warn('Failed to persist golden_spike (local change kept):', err));
+  // Now that the spike is set, the rings have a center — offer scale calibration.
+  if (!mapScale) scaleMode = 'prompt';
   renderStatusBar();
   requestDraw();
 }
@@ -488,6 +509,64 @@ function rejectGoldenSpike() {
   canvas.style.cursor = CIRCLE_CURSOR;
   renderStatusBar();
   requestDraw();
+}
+
+function applyMapScale(corrections) {
+  if (!Array.isArray(corrections)) return;
+  for (const c of corrections) {
+    if (!c || c.type !== 'map_scale') continue;
+    const v = Number(c.unitsPerFoot);
+    if (!isFinite(v) || v <= 0) continue;
+    mapScale = v;
+  }
+}
+
+function startScaleAdjust() {
+  scaleMode = 'adjusting';
+  // Seed with a reasonable initial guess: BRC outer diameter is ~8160 ft;
+  // assume the city occupies roughly half the PDF page width.
+  if (!mapScale && layerData) mapScale = layerData.width / 16000;
+  if (!mapScale) mapScale = 1;
+  scaleStep = 0.1;
+  renderStatusBar();
+  requestDraw();
+}
+
+function skipScale() {
+  scaleMode = null;
+  renderStatusBar();
+  requestDraw();
+}
+
+function acceptScale() {
+  if (scaleMode !== 'adjusting' || !mapScale) return;
+  scaleMode = null;
+  fetch('/corrections', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ type: 'map_scale', unitsPerFoot: mapScale }),
+  }).then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); })
+    .catch(err => console.warn('Failed to persist map_scale (local change kept):', err));
+  renderStatusBar();
+  requestDraw();
+}
+
+function bumpScale(direction) {
+  if (scaleMode !== 'adjusting' || !mapScale) return;
+  // Multiplicative so visual change is proportional regardless of magnitude.
+  if (direction > 0) mapScale = mapScale * (1 + scaleStep);
+  else               mapScale = mapScale / (1 + scaleStep);
+  renderStatusBar();
+  requestDraw();
+}
+
+function bumpScaleStep(direction) {
+  if (scaleMode !== 'adjusting') return;
+  // > makes step rougher (×10), < makes it finer (÷10). Bounded so the user
+  // can't get stuck at unusable extremes.
+  if (direction > 0) scaleStep = Math.min(1, scaleStep * 10);
+  else               scaleStep = Math.max(1e-6, scaleStep / 10);
+  renderStatusBar();
 }
 
 // Apply name_override corrections to campOutlines. Runs after precomputeNames
@@ -860,6 +939,27 @@ function renderStatusBar() {
     bar.appendChild(span);
     mkBtn('ACCEPT', acceptGoldenSpike);
     mkBtn('REJECT', rejectGoldenSpike);
+    return;
+  }
+
+  // Map-scale calibration — gated on the spike (we need a center for the rings).
+  if (scaleMode === 'prompt') {
+    bar.style.display = 'block';
+    const span = document.createElement('span');
+    span.textContent = 'Map scale not set. Calibrate now?';
+    bar.appendChild(span);
+    mkBtn('YES', startScaleAdjust);
+    mkBtn('SKIP', skipScale);
+    return;
+  }
+  if (scaleMode === 'adjusting') {
+    bar.style.display = 'block';
+    const span = document.createElement('span');
+    const scaleTxt = mapScale.toPrecision(6);
+    const stepTxt = (scaleStep * 100).toPrecision(2) + '%';
+    span.textContent = `Scale: ${scaleTxt} u/ft  ·  step ${stepTxt}  ·  + / − adjust,  < / > step,  Enter to accept`;
+    bar.appendChild(span);
+    mkBtn('ACCEPT', acceptScale);
     return;
   }
 
@@ -1377,9 +1477,14 @@ function draw() {
   }
   ctx.stroke();
 
+  // During scale calibration the camp outlines (which don't always sit cleanly
+  // on the street borders) become visual noise; hide them so the green street
+  // rings are the only thing the user is comparing against.
+  const hideCampOutlines = scaleMode === 'adjusting';
+
   // Diagnostic: any camp whose extracted name didn't match camps.json gets
   // a soft neon-pink fill so unidentified camps stand out.
-  if (canonicalByKey.size) {
+  if (canonicalByKey.size && !hideCampOutlines) {
     ctx.fillStyle = 'rgba(255, 105, 180, 0.35)';
     for (const co of campOutlines) {
       if (co.matched) continue;
@@ -1390,7 +1495,7 @@ function draw() {
   }
 
   // Highlight fill goes UNDER the strokes and text so labels remain on top.
-  if (hoveredIdx >= 0 && hoveredIdx < campOutlines.length) {
+  if (hoveredIdx >= 0 && hoveredIdx < campOutlines.length && !hideCampOutlines) {
     ctx.fillStyle = '#FFFF00'; // neon yellow
     ctx.fill(campOutlines[hoveredIdx].path);
   }
@@ -1407,6 +1512,7 @@ function draw() {
   ctx.beginPath();
   for (const item of paths) {
     if (item.layer === 'Base Map Things') continue;
+    if (hideCampOutlines && item.layer === 'Camp Outlines') continue;
     if (isUnclosedCampOutline(item)) continue;
     if (previewSet && previewSet.has(item)) continue;
     addCmdsToCurrentPath(item.cmds);
@@ -1415,15 +1521,17 @@ function draw() {
 
   // Pass 2: unclosed Camp Outline polygons in red, double-width — so the artist's
   // missing closePath stands out at a glance. Skip preview items; pass 3 styles them.
-  ctx.strokeStyle = '#FF0000';
-  ctx.lineWidth = (dpr / s) * 2;
-  ctx.beginPath();
-  for (const item of paths) {
-    if (!isUnclosedCampOutline(item)) continue;
-    if (previewSet && previewSet.has(item)) continue;
-    addCmdsToCurrentPath(item.cmds);
+  if (!hideCampOutlines) {
+    ctx.strokeStyle = '#FF0000';
+    ctx.lineWidth = (dpr / s) * 2;
+    ctx.beginPath();
+    for (const item of paths) {
+      if (!isUnclosedCampOutline(item)) continue;
+      if (previewSet && previewSet.has(item)) continue;
+      addCmdsToCurrentPath(item.cmds);
+    }
+    ctx.stroke();
   }
-  ctx.stroke();
 
   // Pass 3: pending correction preview. Drawn last so it's clearly the
   // user's pending change rather than current geometry.
@@ -1442,6 +1550,12 @@ function draw() {
     for (const item of pendingCorrection.pathItems) addCmdsToCurrentPath(item.cmds);
     ctx.stroke();
     ctx.setLineDash([]);
+  }
+
+  // Map-scale calibration overlay: BRC concentric streets as translucent green
+  // annular sectors centered on the spike. PDF-space transform still active.
+  if (scaleMode === 'adjusting' && goldenSpike && mapScale > 0) {
+    drawScaleRings();
   }
 
   // Text labels in device-pixel space.
@@ -1600,6 +1714,34 @@ function drawGoldenSpikeGuides(mxDev, myDev) {
     ctx.lineTo(mxDev + dx * len, myDev + dy * len);
   }
   ctx.stroke();
+}
+
+// Render the six BRC ring streets as translucent green annular sectors
+// spanning clock hours 2:00 → 10:00 (the populated arc). PDF space; +Y is up.
+function drawScaleRings() {
+  const cx = goldenSpike.x, cy = goldenSpike.y;
+  const u = mapScale;
+  const N = 120; // segments per arc — plenty smooth at any reasonable zoom
+  ctx.fillStyle = 'rgba(0, 200, 0, 0.35)';
+  for (const [innerFt, widthFt] of SCALE_RINGS) {
+    const r1 = innerFt * u;
+    const r2 = (innerFt + widthFt) * u;
+    ctx.beginPath();
+    for (let i = 0; i <= N; i++) {
+      const h = 2 + 8 * (i / N);
+      const a = h * Math.PI / 6;
+      const x = cx + r2 * Math.sin(a);
+      const y = cy + r2 * Math.cos(a);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    for (let i = N; i >= 0; i--) {
+      const h = 2 + 8 * (i / N);
+      const a = h * Math.PI / 6;
+      ctx.lineTo(cx + r1 * Math.sin(a), cy + r1 * Math.cos(a));
+    }
+    ctx.closePath();
+    ctx.fill();
+  }
 }
 
 function drawGoldenSpikeCross(pdfX, pdfY, color) {
@@ -1770,6 +1912,13 @@ window.addEventListener('keydown', (e) => {
     proposeGoldenSpike();
     return;
   }
+  if (scaleMode === 'adjusting') {
+    if (e.key === '+' || e.key === '=') { e.preventDefault(); bumpScale(+1); return; }
+    if (e.key === '-' || e.key === '_') { e.preventDefault(); bumpScale(-1); return; }
+    if (e.key === '>' || e.key === '.') { e.preventDefault(); bumpScaleStep(+1); return; }
+    if (e.key === '<' || e.key === ',') { e.preventDefault(); bumpScaleStep(-1); return; }
+    if (e.key === 'Enter')              { e.preventDefault(); acceptScale(); return; }
+  }
   if (drawingMode) {
     if (e.key === 'Enter') {
       e.preventDefault();
@@ -1818,7 +1967,9 @@ Promise.all([
   precomputeNames();
   applyNameOverrides(corrections);
   applyGoldenSpike(corrections);
+  applyMapScale(corrections);
   if (!goldenSpike) goldenSpikeMode = 'prompt';
+  else if (!mapScale) scaleMode = 'prompt';
   buildUnmatchedList();
   if (unmatchedList.length) console.log(`Unmatched camps: ${unmatchedList.length}`);
   fitToWindow();
