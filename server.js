@@ -75,6 +75,12 @@ const html = `<!doctype html>
     cursor: pointer;
   }
   #status-bar button:disabled { cursor: default; opacity: 0.5; }
+  #status-bar input {
+    margin-left: 4px;
+    margin-right: 4px;
+    font: inherit;
+    padding: 2px 6px;
+  }
 </style>
 </head>
 <body>

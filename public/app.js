@@ -14,21 +14,40 @@ let hoveredIdx = -1;
 let hoveredName = '';
 let lastClientX = 0, lastClientY = 0;
 
-// Interactive Polygon Closing Mode state
+// Interactive mode (single mode at a time): 'unclosed' fixes geometry, then
+// 'unmatched' assigns names. 'unmatched' is offered only after all unclosed
+// polygons have been resolved.
+let interactiveMode = null;        // null | 'unclosed' | 'unmatched'
+
+// Polygon-closing mode state
 let unclosedList = [];             // [{ pathItems: [...], bbox, key }] — deduped by polygonKey
-let interactiveMode = false;
 let currentUnclosedIdx = 0;
 let pendingCorrection = null;      // { type, pathItems, key, originalCmdsPerItem? }
 
-// Polygon redraw drawing-mode state
+// Unmatched-camp-naming mode state
+let unmatchedList = [];            // [{ co }] — campOutlines entries with no matched name yet
+let currentUnmatchedIdx = 0;
+let unmatchedNameInput = '';       // current text in the input field
+
+// Polygon drawing-mode state (shared by REDRAW of an unclosed polygon and
+// ADD of a brand-new polygon — drawingPurpose tells the two apart).
 let drawingMode = false;
-let drawingTargetEntry = null;     // unclosedList entry whose polygon is being redrawn
+let drawingPurpose = null;         // 'redraw' | 'addNew'
+let drawingTargetEntry = null;     // unclosedList entry whose polygon is being redrawn (null for addNew)
 let drawingPoints = [];            // [[x, y], ...] in PDF user space
 let drawingCursorPdf = null;       // [x, y] last cursor pos in PDF user space (rubber-band)
                                    //  — already snapped if a snap target is active
 let drawingSnapCandidates = [];    // [[x, y], ...] vertices of all camp polygons in PDF user space
 let drawingSnapHit = null;         // [x, y] of the currently-active snap target, or null
 const SNAP_THRESHOLD_PX = 5;       // device pixels
+
+// Add-polygon step state. The user is prompted once (after fixing unclosed
+// polygons) to add any camps missing from the PDF. Once they've added at
+// least one polygon (recorded as `add_polygon` in corrections.json) or
+// explicitly clicked DONE on the prompt (recorded as `add_polygons_done`),
+// the prompt is skipped on subsequent loads.
+let addPolygonsStepDone = false;
+let polygonsAddedThisSession = 0;
 
 function normalizeName(s) {
   return String(s)
@@ -125,7 +144,10 @@ function polygonKeyFromBbox(bbox) {
 function applyCorrections(layerData, corrections) {
   if (!Array.isArray(corrections) || !corrections.length) return;
   for (const c of corrections) {
-    if (!c || typeof c.polygonKey !== 'string') continue;
+    if (!c) continue;
+    // `add_polygon` and `add_polygons_done` have no polygonKey; all others do.
+    const needsKey = c.type !== 'add_polygon' && c.type !== 'add_polygons_done';
+    if (needsKey && typeof c.polygonKey !== 'string') continue;
     if (c.type === 'delete_polygon') {
       layerData.paths = layerData.paths.filter(item => {
         if (item.layer !== 'Camp Outlines') return true;
@@ -147,7 +169,16 @@ function applyCorrections(layerData, corrections) {
         // an array but we never mutate cmd elements, only the cmds list.
         item.cmds = c.newCmds.map(cmd => cmd.slice());
       }
+    } else if (c.type === 'add_polygon' && Array.isArray(c.newCmds)) {
+      // The user drew a polygon for a camp missing from the PDF. Append as a
+      // regular Camp Outlines path so buildHitTest picks it up like any other.
+      layerData.paths.push({
+        layer: 'Camp Outlines',
+        cmds: c.newCmds.map(cmd => cmd.slice()),
+      });
     }
+    // `add_polygons_done` is a marker correction with no path effect; it's
+    // read separately in the load chain to gate the add-polygon prompt.
   }
 }
 
@@ -264,7 +295,20 @@ function discardPendingCorrection() {
   // Both `close` and `redraw` mutate cmds during preview. `delete` is
   // preview-only (paths aren't spliced until ACCEPT), so nothing to restore
   // from cmds — but its hit-test entry was hidden, which we do undo.
-  if ((pendingCorrection.type === 'close' || pendingCorrection.type === 'redraw')
+  // `addNew` lives entirely in fresh entries we appended; we splice them out.
+  if (pendingCorrection.type === 'addNew') {
+    const { newCo, pathItems } = pendingCorrection;
+    if (newCo) {
+      const idx = campOutlines.indexOf(newCo);
+      if (idx >= 0) campOutlines.splice(idx, 1);
+    }
+    if (layerData && pathItems) {
+      const removeSet = new Set(pathItems);
+      layerData.paths = layerData.paths.filter(p => !removeSet.has(p));
+    }
+    sortCampOutlinesByArea();
+    hoveredIdx = -1;
+  } else if ((pendingCorrection.type === 'close' || pendingCorrection.type === 'redraw')
       && pendingCorrection.originalCmdsPerItem) {
     const { pathItems, originalCmdsPerItem } = pendingCorrection;
     for (let i = 0; i < pathItems.length; i++) pathItems[i].cmds = originalCmdsPerItem[i];
@@ -273,12 +317,22 @@ function discardPendingCorrection() {
   pendingCorrection = null;
 }
 
-function enterInteractiveMode() {
-  if (!unclosedList.length) return;
-  interactiveMode = true;
-  currentUnclosedIdx = 0;
-  discardPendingCorrection();
-  zoomToBbox(unclosedList[0].bbox);
+function enterInteractiveMode(mode) {
+  if (mode === 'unclosed') {
+    if (!unclosedList.length) return;
+    interactiveMode = 'unclosed';
+    currentUnclosedIdx = 0;
+    discardPendingCorrection();
+    zoomToBbox(unclosedList[0].bbox);
+  } else if (mode === 'unmatched') {
+    if (!unmatchedList.length) return;
+    interactiveMode = 'unmatched';
+    currentUnmatchedIdx = 0;
+    unmatchedNameInput = unmatchedList[0].co.name || '';
+    zoomToBbox(unmatchedList[0].co.bbox);
+  } else {
+    return;
+  }
   renderStatusBar();
   requestDraw();
 }
@@ -286,7 +340,8 @@ function enterInteractiveMode() {
 function exitInteractiveMode() {
   if (drawingMode) cancelDrawing();
   discardPendingCorrection();
-  interactiveMode = false;
+  interactiveMode = null;
+  unmatchedNameInput = '';
   renderStatusBar();
   requestDraw();
 }
@@ -299,6 +354,79 @@ function goToUnclosed(idx) {
   zoomToBbox(unclosedList[idx].bbox);
   renderStatusBar();
   requestDraw();
+}
+
+function goToUnmatched(idx) {
+  if (idx < 0 || idx >= unmatchedList.length) return;
+  currentUnmatchedIdx = idx;
+  unmatchedNameInput = unmatchedList[idx].co.name || '';
+  zoomToBbox(unmatchedList[idx].co.bbox);
+  renderStatusBar();
+  requestDraw();
+}
+
+function acceptUnmatchedName() {
+  const name = unmatchedNameInput.trim();
+  if (!name) return; // ignore empty submissions
+  const entry = unmatchedList[currentUnmatchedIdx];
+  if (!entry) return;
+  const co = entry.co;
+  const polygonKey = polygonKeyFromBbox(co.bbox);
+
+  // Apply locally so the camp leaves the unmatched state immediately.
+  co.name = name;
+  co.userNamed = true;
+  co.matched = canonicalByKey.size > 0 && canonicalByKey.has(normalizeName(name));
+
+  fetch('/corrections', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ type: 'name_override', polygonKey, name }),
+  }).then(r => {
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+  }).catch(err => {
+    console.warn('Failed to persist name override:', err);
+  });
+
+  unmatchedList.splice(currentUnmatchedIdx, 1);
+  if (unmatchedList.length === 0) {
+    interactiveMode = null;
+    unmatchedNameInput = '';
+    updateHoverFromCursor();
+  } else {
+    if (currentUnmatchedIdx >= unmatchedList.length) currentUnmatchedIdx = unmatchedList.length - 1;
+    // Pre-fill with the next camp's auto-extracted name, matching the
+    // PREVIOUS/NEXT navigation behavior.
+    unmatchedNameInput = unmatchedList[currentUnmatchedIdx].co.name || '';
+    zoomToBbox(unmatchedList[currentUnmatchedIdx].co.bbox);
+  }
+  renderStatusBar();
+  requestDraw();
+}
+
+function buildUnmatchedList() {
+  unmatchedList = campOutlines
+    .filter(co => !co.matched && !co.userNamed)
+    .map(co => ({ co }));
+  unmatchedList.sort((a, b) =>
+    (b.co.bbox[3] - a.co.bbox[3]) || (a.co.bbox[0] - b.co.bbox[0])
+  );
+}
+
+// Apply name_override corrections to campOutlines. Runs after precomputeNames
+// so the override has the last word over the auto-extracted name.
+function applyNameOverrides(corrections) {
+  if (!Array.isArray(corrections)) return;
+  for (const c of corrections) {
+    if (!c || c.type !== 'name_override') continue;
+    if (typeof c.polygonKey !== 'string' || typeof c.name !== 'string') continue;
+    for (const co of campOutlines) {
+      if (polygonKeyFromBbox(co.bbox) !== c.polygonKey) continue;
+      co.name = c.name;
+      co.userNamed = true;
+      co.matched = canonicalByKey.size > 0 && canonicalByKey.has(normalizeName(c.name));
+    }
+  }
 }
 
 function startCloseProposal() {
@@ -377,6 +505,7 @@ function startRedrawProposal() {
   const entry = unclosedList[currentUnclosedIdx];
   if (!entry) return;
   drawingMode = true;
+  drawingPurpose = 'redraw';
   drawingTargetEntry = entry;
   drawingPoints = [];
   drawingCursorPdf = null;
@@ -387,8 +516,44 @@ function startRedrawProposal() {
   requestDraw();
 }
 
+// Enter polygon-drawing mode to ADD a brand-new polygon (a camp missing from
+// the PDF entirely). Shares the same drawing flow as REDRAW; finalizeDrawing
+// branches on drawingPurpose to either replace an existing polygon or
+// create a fresh one.
+function startAddPolygon() {
+  drawingMode = true;
+  drawingPurpose = 'addNew';
+  drawingTargetEntry = null;
+  drawingPoints = [];
+  drawingCursorPdf = null;
+  drawingSnapHit = null;
+  buildDrawingSnapCandidates();
+  canvas.style.cursor = 'crosshair';
+  renderStatusBar();
+  requestDraw();
+}
+
+// User explicitly clicked DONE on the add-polygon prompt. If they didn't add
+// anything in this session, persist an `add_polygons_done` marker so they
+// aren't re-prompted on future loads.
+function finishAddPolygonsStep() {
+  if (polygonsAddedThisSession === 0) {
+    fetch('/corrections', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'add_polygons_done' }),
+    }).then(r => {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+    }).catch(err => console.warn('Failed to persist add_polygons_done:', err));
+  }
+  addPolygonsStepDone = true;
+  renderStatusBar();
+  requestDraw();
+}
+
 function cancelDrawing() {
   drawingMode = false;
+  drawingPurpose = null;
   drawingTargetEntry = null;
   drawingPoints = [];
   drawingCursorPdf = null;
@@ -444,7 +609,7 @@ function handleDrawingClick(clientX, clientY) {
 }
 
 function finalizeDrawing() {
-  if (!drawingMode || !drawingTargetEntry) return;
+  if (!drawingMode) return;
   if (drawingPoints.length < 3) return;
   // Build a closed cmds array from the accumulated vertices.
   const cmds = [['M', drawingPoints[0][0], drawingPoints[0][1]]];
@@ -452,21 +617,52 @@ function finalizeDrawing() {
     cmds.push(['L', drawingPoints[i][0], drawingPoints[i][1]]);
   }
   cmds.push(['Z']);
-  // Replace the target's cmds across all artboard copies; remember originals so
-  // REJECT can restore.
-  const entry = drawingTargetEntry;
-  const originalCmdsPerItem = entry.pathItems.map(p => p.cmds.slice());
-  for (const p of entry.pathItems) p.cmds = cmds.map(c => c.slice());
-  const savedHit = applyHitTestPreview(entry, 'redraw');
-  pendingCorrection = {
-    type: 'redraw',
-    pathItems: entry.pathItems,
-    key: entry.key,
-    originalCmdsPerItem,
-    newCmds: cmds,
-    savedHit,
-  };
+
+  if (drawingPurpose === 'redraw') {
+    if (!drawingTargetEntry) return;
+    const entry = drawingTargetEntry;
+    const originalCmdsPerItem = entry.pathItems.map(p => p.cmds.slice());
+    for (const p of entry.pathItems) p.cmds = cmds.map(c => c.slice());
+    const savedHit = applyHitTestPreview(entry, 'redraw');
+    pendingCorrection = {
+      type: 'redraw',
+      pathItems: entry.pathItems,
+      key: entry.key,
+      originalCmdsPerItem,
+      newCmds: cmds,
+      savedHit,
+    };
+  } else if (drawingPurpose === 'addNew') {
+    // Create a brand-new path + campOutline entry. Live-attach to the world
+    // immediately so the green preview's hit-test/hover works in place;
+    // discardPendingCorrection will unwind if the user rejects.
+    const newPathItem = {
+      layer: 'Camp Outlines',
+      cmds: cmds.map(c => c.slice()),
+    };
+    layerData.paths.push(newPathItem);
+    const { path, bbox } = buildPath2D(newPathItem.cmds);
+    const newCo = { path, bbox, cmds: newPathItem.cmds };
+    // Resolve any name that happens to lie inside (or callout-pointing-into)
+    // the new polygon so the preview already shows the right HUD on hover.
+    campOutlines.push(newCo);
+    const name = (findCalloutNameForPath(newCo) || findCampNameForPath(newCo)) || '';
+    newCo.name = name;
+    const k = name ? normalizeName(name) : '';
+    newCo.matched = !!(name && canonicalByKey.size && canonicalByKey.has(k));
+    newCo.userNamed = false;
+    sortCampOutlinesByArea();
+    hoveredIdx = -1;
+    pendingCorrection = {
+      type: 'addNew',
+      pathItems: [newPathItem],
+      newCo,
+      newCmds: cmds,
+    };
+  }
+
   drawingMode = false;
+  drawingPurpose = null;
   drawingTargetEntry = null;
   drawingPoints = [];
   drawingCursorPdf = null;
@@ -485,22 +681,43 @@ function rejectCorrection() {
 
 function acceptCorrection() {
   if (!pendingCorrection) return;
-  const { type, key, pathItems, newCmds, savedHit } = pendingCorrection;
+  const { type, key, pathItems, newCmds, savedHit, newCo } = pendingCorrection;
   pendingCorrection = null;
   commitHitTestPreview(savedHit, type);
   // For `delete`, actually remove the matching paths from layerData.paths now
-  // (preview state didn't touch them). For `close` and `redraw`, cmds were
-  // already mutated during preview.
+  // (preview state didn't touch them). For `close`/`redraw`/`addNew`, the
+  // path mutations / additions were already applied during preview.
   if (type === 'delete' && layerData) {
     const removeSet = new Set(pathItems);
     layerData.paths = layerData.paths.filter(p => !removeSet.has(p));
   }
+  if (type === 'addNew') {
+    // If the new polygon's auto-extracted name didn't match a canonical entry,
+    // surface it in the unmatched list so the user can name it next.
+    if (newCo && !newCo.matched && !newCo.userNamed) {
+      unmatchedList.push({ co: newCo });
+      unmatchedList.sort((a, b) =>
+        (b.co.bbox[3] - a.co.bbox[3]) || (a.co.bbox[0] - b.co.bbox[0])
+      );
+    }
+    polygonsAddedThisSession++;
+    // Note: don't set addPolygonsStepDone here. The user can keep adding more
+    // in this session; the prompt only goes away when they click DONE. The
+    // recorded add_polygon makes the step "done" on future loads.
+  }
+  // Build the persisted payload.
   const persistType =
     type === 'delete' ? 'delete_polygon' :
     type === 'redraw' ? 'redraw_polygon' :
+    type === 'addNew' ? 'add_polygon' :
     'close_polygon';
-  const payload = { type: persistType, polygonKey: key };
-  if (type === 'redraw') payload.newCmds = newCmds;
+  let payload;
+  if (type === 'addNew') {
+    payload = { type: persistType, newCmds };
+  } else {
+    payload = { type: persistType, polygonKey: key };
+    if (type === 'redraw') payload.newCmds = newCmds;
+  }
   fetch('/corrections', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -510,10 +727,16 @@ function acceptCorrection() {
   }).catch(err => {
     console.warn('Failed to persist correction (local change kept):', err);
   });
-  // Drop the just-closed entry from the navigation list.
+  // Routing after accept. `addNew` returns to the ADD/DONE prompt so the user
+  // can keep adding more polygons. The unclosed-list types splice + advance.
+  if (type === 'addNew') {
+    renderStatusBar();
+    requestDraw();
+    return;
+  }
   unclosedList.splice(currentUnclosedIdx, 1);
   if (unclosedList.length === 0) {
-    interactiveMode = false;
+    interactiveMode = null;
   } else {
     if (currentUnclosedIdx >= unclosedList.length) currentUnclosedIdx = unclosedList.length - 1;
     zoomToBbox(unclosedList[currentUnclosedIdx].bbox);
@@ -525,12 +748,6 @@ function acceptCorrection() {
 function renderStatusBar() {
   const bar = document.getElementById('status-bar');
   if (!bar) return;
-  if (!interactiveMode && unclosedList.length === 0) {
-    bar.style.display = 'none';
-    bar.textContent = '';
-    return;
-  }
-  bar.style.display = 'block';
   bar.textContent = '';
   const mkBtn = (label, onClick, opts = {}) => {
     const b = document.createElement('button');
@@ -541,16 +758,10 @@ function renderStatusBar() {
     bar.appendChild(b);
     return b;
   };
-  if (!interactiveMode) {
-    const span = document.createElement('span');
-    const n = unclosedList.length;
-    span.textContent = `${n} unclosed polygon${n === 1 ? '' : 's'}`;
-    bar.appendChild(span);
-    mkBtn('FIX', enterInteractiveMode);
-    return;
-  }
-  // While drawing a replacement polygon: show progress + cancel.
+
+  // Drawing in progress (REDRAW or ADD) — shared UI.
   if (drawingMode) {
+    bar.style.display = 'block';
     const span = document.createElement('span');
     const n = drawingPoints.length;
     const hint = n < 3
@@ -561,22 +772,127 @@ function renderStatusBar() {
     mkBtn('CANCEL', cancelDrawing);
     return;
   }
-  // Interactive (no drawing, no preview yet, or preview pending)
-  const counter = document.createElement('span');
-  counter.textContent = `Polygon ${currentUnclosedIdx + 1} of ${unclosedList.length}`;
-  bar.appendChild(counter);
+
+  // Preview of a pending correction (close/delete/redraw/addNew) — shared UI.
   if (pendingCorrection) {
+    bar.style.display = 'block';
+    const span = document.createElement('span');
+    span.textContent =
+      pendingCorrection.type === 'addNew'
+        ? 'Add this polygon?'
+        : `Polygon ${currentUnclosedIdx + 1} of ${unclosedList.length}`;
+    bar.appendChild(span);
     mkBtn('ACCEPT', acceptCorrection);
     mkBtn('REJECT', rejectCorrection);
-  } else {
+    if (pendingCorrection.type !== 'addNew') {
+      // Same exit-from-interactive-mode affordance as the navigation state.
+      const exit = mkBtn('✕', exitInteractiveMode, { title: 'Exit interactive mode' });
+      exit.style.marginLeft = '12px';
+    }
+    return;
+  }
+
+  if (interactiveMode === 'unclosed') {
+    bar.style.display = 'block';
+    const counter = document.createElement('span');
+    counter.textContent = `Polygon ${currentUnclosedIdx + 1} of ${unclosedList.length}`;
+    bar.appendChild(counter);
     mkBtn('PREVIOUS', () => goToUnclosed(currentUnclosedIdx - 1), { disabled: currentUnclosedIdx === 0 });
     mkBtn('CLOSE AUTOMATICALLY', startCloseProposal);
     mkBtn('DELETE', startDeleteProposal);
     mkBtn('REDRAW', startRedrawProposal);
     mkBtn('NEXT', () => goToUnclosed(currentUnclosedIdx + 1), { disabled: currentUnclosedIdx >= unclosedList.length - 1 });
+    const exit = mkBtn('✕', exitInteractiveMode, { title: 'Exit interactive mode' });
+    exit.style.marginLeft = '12px';
+    return;
   }
-  const exit = mkBtn('✕', exitInteractiveMode, { title: 'Exit interactive mode' });
-  exit.style.marginLeft = '12px';
+
+  if (interactiveMode === 'unmatched') {
+    bar.style.display = 'block';
+    const counter = document.createElement('span');
+    counter.textContent = `Camp ${currentUnmatchedIdx + 1} of ${unmatchedList.length}: `;
+    bar.appendChild(counter);
+
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.id = 'unmatched-input';
+    input.setAttribute('list', 'unmatched-suggestions');
+    input.setAttribute('autocomplete', 'off');
+    input.placeholder = 'Type camp name…';
+    input.value = unmatchedNameInput;
+    input.style.font = 'inherit';
+    input.style.padding = '2px 6px';
+    input.style.minWidth = '260px';
+    input.addEventListener('input', e => { unmatchedNameInput = e.target.value; });
+    input.addEventListener('keydown', e => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        acceptUnmatchedName();
+      }
+    });
+    bar.appendChild(input);
+
+    // Datalist of canonical names that aren't already matched on the map.
+    const datalist = document.createElement('datalist');
+    datalist.id = 'unmatched-suggestions';
+    const taken = new Set();
+    for (const co of campOutlines) {
+      if (co.matched && co.name) taken.add(normalizeName(co.name));
+    }
+    for (const [key, original] of canonicalByKey) {
+      if (taken.has(key)) continue;
+      const opt = document.createElement('option');
+      opt.value = original;
+      datalist.appendChild(opt);
+    }
+    bar.appendChild(datalist);
+
+    mkBtn('ACCEPT', acceptUnmatchedName);
+    mkBtn('PREVIOUS', () => goToUnmatched(currentUnmatchedIdx - 1), { disabled: currentUnmatchedIdx === 0 });
+    mkBtn('NEXT', () => goToUnmatched(currentUnmatchedIdx + 1), { disabled: currentUnmatchedIdx >= unmatchedList.length - 1 });
+    const exit = mkBtn('✕', exitInteractiveMode, { title: 'Exit interactive mode' });
+    exit.style.marginLeft = '12px';
+
+    // Auto-focus + select all so the user can ACCEPT if the prefilled
+    // auto-extracted name is right, or just start typing to replace it.
+    setTimeout(() => {
+      const el = document.getElementById('unmatched-input');
+      if (el) { el.focus(); el.select(); }
+    }, 0);
+    return;
+  }
+
+  // Default state — pick which step's prompt to show. Each step is gated on
+  // the previous: unclosed polygons first, then add-missing-polygons (once),
+  // then unmatched-camp naming.
+  if (unclosedList.length > 0) {
+    bar.style.display = 'block';
+    const span = document.createElement('span');
+    const n = unclosedList.length;
+    span.textContent = `${n} unclosed polygon${n === 1 ? '' : 's'}`;
+    bar.appendChild(span);
+    mkBtn('FIX', () => enterInteractiveMode('unclosed'));
+    return;
+  }
+  if (!addPolygonsStepDone) {
+    bar.style.display = 'block';
+    const span = document.createElement('span');
+    span.textContent = 'Add any missing polygons:';
+    bar.appendChild(span);
+    mkBtn('ADD', startAddPolygon);
+    mkBtn('DONE', finishAddPolygonsStep);
+    return;
+  }
+  if (unmatchedList.length > 0) {
+    bar.style.display = 'block';
+    const span = document.createElement('span');
+    const n = unmatchedList.length;
+    span.textContent = `${n} unmatched camp${n === 1 ? '' : 's'}`;
+    bar.appendChild(span);
+    mkBtn('FIX', () => enterInteractiveMode('unmatched'));
+    return;
+  }
+  bar.style.display = 'none';
 }
 
 function buildPath2D(cmds) {
@@ -950,6 +1266,7 @@ function draw() {
     ctx.fillStyle = 'rgba(255, 105, 180, 0.35)';
     for (const co of campOutlines) {
       if (co.matched) continue;
+      if (co.userNamed) continue;     // user has explicitly named it → no longer unmatched
       if (co.previewHidden) continue; // pending-delete preview
       ctx.fill(co.path);
     }
@@ -1296,12 +1613,21 @@ Promise.all([
   }
   // Apply persisted corrections to the in-memory layerData BEFORE buildHitTest /
   // unclosed-list / name precompute so all downstream logic sees the corrected geometry.
-  applyCorrections(layerData, (correctionsDoc && correctionsDoc.corrections) || []);
+  const corrections = (correctionsDoc && correctionsDoc.corrections) || [];
+  applyCorrections(layerData, corrections);
+  // Step is "done" if the user has ever added a polygon or explicitly dismissed
+  // the prompt — either way they aren't prompted again on future loads.
+  addPolygonsStepDone = corrections.some(c =>
+    c && (c.type === 'add_polygon' || c.type === 'add_polygons_done')
+  );
   buildHitTest();
   buildCallouts();
   buildUnclosedList();
   if (unclosedList.length) console.log(`Unclosed camp outlines (drawn red): ${unclosedList.length}`);
   precomputeNames();
+  applyNameOverrides(corrections);
+  buildUnmatchedList();
+  if (unmatchedList.length) console.log(`Unmatched camps: ${unmatchedList.length}`);
   fitToWindow();
   renderStatusBar();
   requestDraw();
