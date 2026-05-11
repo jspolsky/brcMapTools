@@ -1581,6 +1581,10 @@ function draw() {
     ctx.restore();
   }
 
+  // Bottom-center scale bar (Google-Maps style). Picks a "nice" round footage
+  // close to ~100 CSS px and draws a labelled tick-bar.
+  if (mapScale && view.initialized) drawScaleBar();
+
   // Bottom-right HUD: hovered camp name, 12pt sans-serif.
   if (hoveredName) {
     const fontPx = 12 * dpr;
@@ -1742,6 +1746,57 @@ function drawScaleRings() {
     ctx.closePath();
     ctx.fill();
   }
+}
+
+// Scale bar at bottom-center. Width snaps to a 1/2/5 × 10^n number of feet
+// closest to ~100 CSS px wide, so the labelled length is always a round value.
+function drawScaleBar() {
+  const pxPerFt = mapScale * view.scale;
+  if (!isFinite(pxPerFt) || pxPerFt <= 0) return;
+  const targetPx = 100 * dpr;
+  const targetFt = targetPx / pxPerFt;
+  const exp = Math.floor(Math.log10(targetFt));
+  const base = Math.pow(10, exp);
+  const mult = targetFt / base;
+  const nice = (mult < 1.5 ? 1 : mult < 3.5 ? 2 : mult < 7.5 ? 5 : 10) * base;
+  const widthPx = nice * pxPerFt;
+  if (!isFinite(widthPx) || widthPx < 10) return;
+
+  const cx = canvas.width / 2;
+  const margin = 16 * dpr;
+  const tickH = 6 * dpr;
+  const fontPx = 11 * dpr;
+  const padX = 10 * dpr, padY = 4 * dpr, gap = 3 * dpr;
+  const label = nice.toLocaleString('en-US') + ' ft';
+
+  ctx.font = fontPx + 'px sans-serif';
+  ctx.textBaseline = 'alphabetic';
+  ctx.textAlign = 'center';
+  const textW = ctx.measureText(label).width;
+
+  const boxW = Math.max(widthPx, textW) + padX * 2;
+  const boxH = fontPx + gap + tickH + padY * 2;
+  const boxX = cx - boxW / 2;
+  const boxY = canvas.height - margin - boxH;
+
+  ctx.fillStyle = 'rgba(255,255,255,0.9)';
+  ctx.fillRect(boxX, boxY, boxW, boxH);
+  ctx.strokeStyle = 'rgba(0,0,0,0.2)';
+  ctx.lineWidth = 1 * dpr;
+  ctx.strokeRect(boxX + 0.5, boxY + 0.5, boxW - 1, boxH - 1);
+
+  const barY = boxY + boxH - padY;
+  const x1 = cx - widthPx / 2, x2 = cx + widthPx / 2;
+  ctx.strokeStyle = '#000';
+  ctx.lineWidth = 1.5 * dpr;
+  ctx.beginPath();
+  ctx.moveTo(x1, barY); ctx.lineTo(x2, barY);
+  ctx.moveTo(x1, barY - tickH); ctx.lineTo(x1, barY);
+  ctx.moveTo(x2, barY - tickH); ctx.lineTo(x2, barY);
+  ctx.stroke();
+
+  ctx.fillStyle = '#000';
+  ctx.fillText(label, cx, barY - tickH - gap);
 }
 
 function drawGoldenSpikeCross(pdfX, pdfY, color) {
