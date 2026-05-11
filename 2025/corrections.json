@@ -96,6 +96,11 @@
       "type": "name_override",
       "polygonKey": "909,4578,953,4667",
       "name": "Camp PlayApology"
+    },
+    {
+      "type": "name_override",
+      "polygonKey": "1451,5697,1585,5821",
+      "name": "Zendo Pod"
     }
   ]
 }

@@ -1260,6 +1260,19 @@ function draw() {
   ctx.translate(tx, ty + height * s);
   ctx.scale(s, -s);
 
+  // Pass 0: Base Map Things underlayer (streets, etc.). Drawn first so every
+  // other pass — fills, polygon strokes, text — sits on top.
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = '#bbb';
+  ctx.lineWidth = dpr / s;
+  ctx.beginPath();
+  for (const item of paths) {
+    if (item.layer !== 'Base Map Things') continue;
+    addCmdsToCurrentPath(item.cmds);
+  }
+  ctx.stroke();
+
   // Diagnostic: any camp whose extracted name didn't match camps.json gets
   // a soft neon-pink fill so unidentified camps stand out.
   if (canonicalByKey.size) {
@@ -1284,10 +1297,12 @@ function draw() {
   const previewSet = pendingCorrection ? new Set(pendingCorrection.pathItems) : null;
 
   // Pass 1: everything except unclosed Camp Outlines and the preview, in thin black.
+  // Base Map Things already rendered in Pass 0.
   ctx.strokeStyle = '#000';
   ctx.lineWidth = dpr / s; // ≈ 1 CSS pixel regardless of zoom
   ctx.beginPath();
   for (const item of paths) {
+    if (item.layer === 'Base Map Things') continue;
     if (isUnclosedCampOutline(item)) continue;
     if (previewSet && previewSet.has(item)) continue;
     addCmdsToCurrentPath(item.cmds);

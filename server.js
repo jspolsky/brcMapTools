@@ -12,6 +12,7 @@ const TARGET_LAYERS = [
   'Listed Name Callouts',
   'Camp Names',
   'Camp Outlines',
+  'Base Map Things',
 ];
 
 console.log(`Extracting layers from ${PDF_PATH}...`);
