@@ -1,10 +1,17 @@
 const canvas = document.getElementById('map');
 const ctx = canvas.getContext('2d');
+const compassEl = document.getElementById('compass');
 let layerData = null;
 let dpr = 1;
 
-// View: PDF point (x, y) maps to device px (tx + scale*x, ty + scale*(pdfH - y)).
-const view = { scale: 1, tx: 0, ty: 0, initialized: false };
+// View: PDF point (x, y) maps to UNROTATED device px (tx + scale*x, ty + scale*(pdfH - y)),
+// then rotated by `rotation` radians (CW visually) around the canvas center.
+const view = { scale: 1, tx: 0, ty: 0, rotation: 0, initialized: false };
+
+// BRC's 12:00 axis is roughly 45° west of true north, so the 10:30↔4:30 diagonal
+// lies on the true N-S line. To put north up, rotate the rendered map 45° CW
+// (so 10:30 — true north — moves from the top-left to straight up).
+const BRC_NORTH_ROTATION = Math.PI / 4;
 
 // Hit-test data for Camp Outlines (built once after fetch).
 let campOutlines = [];          // [{ path: Path2D, bbox, cmds, name, matched }]
@@ -138,10 +145,19 @@ function fitToWindow() {
   if (!layerData) return;
   const { width, height } = layerData;
   const margin = 16 * dpr;
-  const sx = (canvas.width  - 2 * margin) / width;
-  const sy = (canvas.height - 2 * margin) / height;
+  // Rotated bounding box of an axis-aligned W×H rectangle by angle θ:
+  //   W' = W|cos θ| + H|sin θ|,  H' = W|sin θ| + H|cos θ|
+  const ca = Math.abs(Math.cos(view.rotation));
+  const sa = Math.abs(Math.sin(view.rotation));
+  const wRot = width * ca + height * sa;
+  const hRot = width * sa + height * ca;
+  const sx = (canvas.width  - 2 * margin) / wRot;
+  const sy = (canvas.height - 2 * margin) / hRot;
   const s = Math.min(sx, sy);
   view.scale = s;
+  // tx/ty are pre-rotation; centering the PDF in unrotated frame puts the PDF
+  // center at canvas center, which is rotation-invariant (rotation around that
+  // same center fixes it in place).
   view.tx = (canvas.width  - width  * s) / 2;
   view.ty = (canvas.height - height * s) / 2;
   view.initialized = true;
@@ -833,8 +849,7 @@ function clientToPdf(clientX, clientY) {
 // projection of a PDF point.
 function clientToPdfPointDistDev(clientX, clientY, pdfPt) {
   const devX = clientX * dpr, devY = clientY * dpr;
-  const projX = view.tx + view.scale * pdfPt[0];
-  const projY = view.ty + view.scale * (layerData.height - pdfPt[1]);
+  const [projX, projY] = pdfToDevice(pdfPt[0], pdfPt[1]);
   return Math.hypot(devX - projX, devY - projY);
 }
 
@@ -1552,10 +1567,35 @@ function findCampNameForPath(pi) {
   return parts.join(' ');
 }
 
+// Inverse of the screen-space rotation around the canvas center.
+function unrotateScreen(devX, devY) {
+  if (!view.rotation) return [devX, devY];
+  const cx = canvas.width / 2, cy = canvas.height / 2;
+  const rx = devX - cx, ry = devY - cy;
+  const c = Math.cos(-view.rotation), sn = Math.sin(-view.rotation);
+  return [cx + rx * c - ry * sn, cy + rx * sn + ry * c];
+}
+
+// Forward screen-space rotation around the canvas center.
+function rotateScreen(devX, devY) {
+  if (!view.rotation) return [devX, devY];
+  const cx = canvas.width / 2, cy = canvas.height / 2;
+  const rx = devX - cx, ry = devY - cy;
+  const c = Math.cos(view.rotation), sn = Math.sin(view.rotation);
+  return [cx + rx * c - ry * sn, cy + rx * sn + ry * c];
+}
+
 function deviceToPdf(devX, devY) {
-  const x = (devX - view.tx) / view.scale;
-  const y = layerData.height - (devY - view.ty) / view.scale;
+  const [ux, uy] = unrotateScreen(devX, devY);
+  const x = (ux - view.tx) / view.scale;
+  const y = layerData.height - (uy - view.ty) / view.scale;
   return [x, y];
+}
+
+function pdfToDevice(pdfX, pdfY) {
+  const ux = view.tx + view.scale * pdfX;
+  const uy = view.ty + view.scale * (layerData.height - pdfY);
+  return rotateScreen(ux, uy);
 }
 
 function updateHoverFromCursor() {
@@ -1585,6 +1625,27 @@ function requestDraw() {
   requestAnimationFrame(() => { drawQueued = false; draw(); });
 }
 
+// Reset the canvas transform to: screen-space rotation around the canvas center.
+// Content drawn under this transform is positioned in unrotated screen pixels
+// but appears rotated by view.rotation along with the rest of the map.
+function applyRotatedScreenTransform() {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  if (view.rotation) {
+    const cx = canvas.width / 2, cy = canvas.height / 2;
+    ctx.translate(cx, cy);
+    ctx.rotate(view.rotation);
+    ctx.translate(-cx, -cy);
+  }
+}
+
+// Compose the rotated screen transform with the PDF user-space transform.
+function applyWorldTransform() {
+  applyRotatedScreenTransform();
+  const { scale: s, tx, ty } = view;
+  ctx.translate(tx, ty + layerData.height * s);
+  ctx.scale(s, -s);
+}
+
 function draw() {
   if (!layerData) return;
   const { width, height, paths, texts = [] } = layerData;
@@ -1593,9 +1654,8 @@ function draw() {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-  // PDF user space (Y up) → device, with current view scale & offset.
-  ctx.translate(tx, ty + height * s);
-  ctx.scale(s, -s);
+  // PDF user space (Y up) → rotated device.
+  applyWorldTransform();
 
   // Pass 0: Base Map Things underlayer (streets, etc.). Drawn first so every
   // other pass — fills, polygon strokes, text — sits on top.
@@ -1702,8 +1762,9 @@ function draw() {
     drawScaleRings();
   }
 
-  // Text labels in device-pixel space.
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  // Text labels in device-pixel space, but under the rotated screen transform
+  // so labels rotate together with the rest of the map.
+  applyRotatedScreenTransform();
   ctx.fillStyle = '#000';
   ctx.textBaseline = 'alphabetic';
   ctx.textAlign = 'left';
@@ -1724,6 +1785,7 @@ function draw() {
     ctx.fillText(t.str, 0, 0);
     ctx.restore();
   }
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
 
   // Bottom-center scale bar (Google-Maps style). Picks a "nice" round footage
   // close to ~100 CSS px and draws a labelled tick-bar.
@@ -1750,9 +1812,10 @@ function draw() {
     ctx.fillText(hoveredName, boxX + boxW - padX, boxY + boxH - padY);
   }
 
-  // Drawing-mode HUD: in-progress polygon overlay in device-pixel space.
+  // Drawing-mode HUD: in-progress polygon overlay in device-pixel space, drawn
+  // under the rotated screen transform so the polyline follows the map.
   if (drawingMode && drawingPoints.length > 0) {
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    applyRotatedScreenTransform();
     const sx = view.scale, ttx = view.tx, tty = view.ty, H = layerData.height;
     const toDev = ([x, y]) => [ttx + sx * x, tty + sx * (H - y)];
 
@@ -1820,11 +1883,11 @@ function draw() {
   // existing or pending location draws a large +.
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   if (goldenSpikeMode === 'picking') {
+    // Cursor stays at its physical screen position, but the clock-face radials
+    // emanating from it rotate with the map so 12:00 still points to PDF-up.
     drawGoldenSpikeGuides(lastClientX * dpr, lastClientY * dpr);
   } else if (goldenSpikeMode === 'pending' && goldenSpikePending) {
-    // Keep the radials visible during accept/reject, anchored at the proposal.
-    const devX = view.tx + view.scale * goldenSpikePending.x;
-    const devY = view.ty + view.scale * (layerData.height - goldenSpikePending.y);
+    const [devX, devY] = pdfToDevice(goldenSpikePending.x, goldenSpikePending.y);
     drawGoldenSpikeGuides(devX, devY);
   }
   if (goldenSpike) drawGoldenSpikeCross(goldenSpike.x, goldenSpike.y, '#E00000');
@@ -1833,11 +1896,17 @@ function draw() {
 
 // Clock-face alignment guides. Half-hour radials in the range 2:00–10:00
 // inclusive (light red), with 3/6/9 o'clock drawn bolder in saturated red —
-// those are the cardinal BRC street axes the spike should sit on.
+// those are the cardinal BRC street axes the spike should sit on. (mxDev, myDev)
+// is the origin in actual (rotated) screen pixels; angles are BRC-clock-face
+// and rotate with view.rotation so 12:00 still points to PDF-up on screen.
 function drawGoldenSpikeGuides(mxDev, myDev) {
   const len = canvas.width + canvas.height; // overshoots either edge
   ctx.lineCap = 'butt';
   ctx.lineJoin = 'miter';
+
+  ctx.save();
+  ctx.translate(mxDev, myDev);
+  ctx.rotate(view.rotation);
 
   ctx.strokeStyle = '#FFB0B0';
   ctx.lineWidth = 1 * dpr;
@@ -1847,8 +1916,8 @@ function drawGoldenSpikeGuides(mxDev, myDev) {
     if (h === 3 || h === 6 || h === 9) continue;
     const a = h * Math.PI / 6;
     const dx = Math.sin(a), dy = -Math.cos(a);
-    ctx.moveTo(mxDev, myDev);
-    ctx.lineTo(mxDev + dx * len, myDev + dy * len);
+    ctx.moveTo(0, 0);
+    ctx.lineTo(dx * len, dy * len);
   }
   ctx.stroke();
 
@@ -1858,10 +1927,11 @@ function drawGoldenSpikeGuides(mxDev, myDev) {
   for (const h of [3, 6, 9]) {
     const a = h * Math.PI / 6;
     const dx = Math.sin(a), dy = -Math.cos(a);
-    ctx.moveTo(mxDev, myDev);
-    ctx.lineTo(mxDev + dx * len, myDev + dy * len);
+    ctx.moveTo(0, 0);
+    ctx.lineTo(dx * len, dy * len);
   }
   ctx.stroke();
+  ctx.restore();
 }
 
 // Render BRC streets — concentric rings as annular sectors, plus radial
@@ -2340,8 +2410,7 @@ function drawPin(pdfX, pdfY) {
   ctx.save();
   ctx.setTransform(1, 0, 0, 1, 0, 0);
 
-  const devX = view.tx + view.scale * pdfX;
-  const devY = view.ty + view.scale * (layerData.height - pdfY);
+  const [devX, devY] = pdfToDevice(pdfX, pdfY);
 
   const r = 9 * dpr;
   const h = 26 * dpr;
@@ -2381,8 +2450,7 @@ function drawPin(pdfX, pdfY) {
 
 function drawGoldenSpikeCross(pdfX, pdfY, color) {
   if (!layerData) return;
-  const devX = view.tx + view.scale * pdfX;
-  const devY = view.ty + view.scale * (layerData.height - pdfY);
+  const [devX, devY] = pdfToDevice(pdfX, pdfY);
   const armPx = 30 * dpr;
   ctx.strokeStyle = color;
   ctx.lineWidth = 2 * dpr;
@@ -2395,16 +2463,32 @@ function drawGoldenSpikeCross(pdfX, pdfY, color) {
   ctx.stroke();
 }
 
-// Zoom about a device-space point, preserving the PDF coord under that point.
-function zoomAt(cx, cy, factor) {
+// Zoom about a point given in actual (rotated) screen device pixels, preserving
+// the PDF coord under that point. tx/ty live in the unrotated frame, so we
+// inverse-rotate the anchor before applying the standard zoom adjustment.
+function zoomAt(devX, devY, factor) {
   const minS = 0.001, maxS = 200;
+  const [ax, ay] = unrotateScreen(devX, devY);
   const newScale = Math.max(minS, Math.min(maxS, view.scale * factor));
   const eff = newScale / view.scale;
   view.scale = newScale;
-  view.tx = cx + (view.tx - cx) * eff;
-  view.ty = cy + (view.ty - cy) * eff;
+  view.tx = ax + (view.tx - ax) * eff;
+  view.ty = ay + (view.ty - ay) * eff;
   updateHoverFromCursor();
   requestDraw();
+}
+
+// Translate the view by a delta given in actual (rotated) screen device pixels.
+// tx/ty live in the unrotated frame, so the delta is inverse-rotated first.
+function panByScreen(dxDev, dyDev) {
+  if (!view.rotation) {
+    view.tx += dxDev;
+    view.ty += dyDev;
+    return;
+  }
+  const c = Math.cos(view.rotation), sn = Math.sin(view.rotation);
+  view.tx += dxDev * c + dyDev * sn;
+  view.ty += -dxDev * sn + dyDev * c;
 }
 
 // Wheel: zoom (mouse wheel + macOS trackpad pinch via wheel + ctrlKey)
@@ -2449,8 +2533,7 @@ window.addEventListener('mousemove', (e) => {
     requestDraw();
   }
   if (dragging) {
-    view.tx += (e.clientX - dragLastX) * dpr;
-    view.ty += (e.clientY - dragLastY) * dpr;
+    panByScreen((e.clientX - dragLastX) * dpr, (e.clientY - dragLastY) * dpr);
     dragLastX = e.clientX;
     dragLastY = e.clientY;
     requestDraw();
@@ -2500,8 +2583,7 @@ canvas.addEventListener('touchmove', (e) => {
   e.preventDefault();
   if (touchState.mode === 'pan' && e.touches.length === 1) {
     const t = e.touches[0];
-    view.tx += (t.clientX - touchState.x) * dpr;
-    view.ty += (t.clientY - touchState.y) * dpr;
+    panByScreen((t.clientX - touchState.x) * dpr, (t.clientY - touchState.y) * dpr);
     touchState.x = t.clientX;
     touchState.y = t.clientY;
     requestDraw();
@@ -2511,8 +2593,7 @@ canvas.addEventListener('touchmove', (e) => {
     const cx = (a.clientX + b.clientX) / 2;
     const cy = (a.clientY + b.clientY) / 2;
     zoomAt(cx * dpr, cy * dpr, d / touchState.d);
-    view.tx += (cx - touchState.cx) * dpr;
-    view.ty += (cy - touchState.cy) * dpr;
+    panByScreen((cx - touchState.cx) * dpr, (cy - touchState.cy) * dpr);
     touchState.d = d;
     touchState.cx = cx;
     touchState.cy = cy;
@@ -2521,6 +2602,45 @@ canvas.addEventListener('touchmove', (e) => {
 }, { passive: false });
 canvas.addEventListener('touchend', () => { touchState = null; });
 canvas.addEventListener('touchcancel', () => { touchState = null; });
+
+// Compass: click toggles between "12:00 up" (PDF-native) and "north up". The
+// needle inside the icon always points at true north on screen, so it tilts
+// in the 12:00-up mode and points straight up in north-up mode.
+function updateCompassIcon() {
+  const svg = compassEl.querySelector('svg');
+  if (!svg) return;
+  // Needle rotation (CW from screen-up) = angle of true north on screen.
+  // True north sits at PDF-clock-face 10:30 = -45° (CCW) from 12:00; map
+  // rotation θ moves 12:00 to (θ CW from up); thus N is at (θ - 45°) CW from up.
+  const deg = (view.rotation * 180 / Math.PI) - 45;
+  svg.style.transform = `rotate(${deg}deg)`;
+}
+
+function setMapRotation(rad) {
+  if (view.rotation === rad) return;
+  // Pivot around the golden spike if it's known, so it stays put on screen
+  // across the toggle. Otherwise the canvas center is the rotation fixed point,
+  // so no tx/ty change is needed.
+  if (goldenSpike && layerData) {
+    const [sx, sy] = pdfToDevice(goldenSpike.x, goldenSpike.y); // with OLD rotation
+    view.rotation = rad;
+    const [ux, uy] = unrotateScreen(sx, sy);                    // with NEW rotation
+    view.tx = ux - view.scale * goldenSpike.x;
+    view.ty = uy - view.scale * (layerData.height - goldenSpike.y);
+  } else {
+    view.rotation = rad;
+  }
+  updateHoverFromCursor();
+  updateCompassIcon();
+  requestDraw();
+}
+
+compassEl.addEventListener('click', () => {
+  const target = view.rotation === 0 ? BRC_NORTH_ROTATION : 0;
+  setMapRotation(target);
+});
+
+updateCompassIcon();
 
 function onResize() {
   if (!layerData || !view.initialized) {

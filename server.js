@@ -82,11 +82,40 @@ const html = `<!doctype html>
     font: inherit;
     padding: 2px 6px;
   }
+  #compass {
+    position: absolute;
+    top: 16px;
+    right: 16px;
+    width: 48px;
+    height: 48px;
+    background: rgba(255,255,255,0.92);
+    border: 1px solid rgba(0,0,0,0.2);
+    border-radius: 50%;
+    cursor: pointer;
+    user-select: none;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.15);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  #compass svg {
+    width: 100%;
+    height: 100%;
+    transition: transform 250ms ease-out;
+  }
 </style>
 </head>
 <body>
   <canvas id="map"></canvas>
   <div id="status-bar"></div>
+  <div id="compass" title="Toggle map orientation (12:00 up / North up)">
+    <svg viewBox="-24 -24 48 48" xmlns="http://www.w3.org/2000/svg">
+      <circle cx="0" cy="0" r="20" fill="none" stroke="#999" stroke-width="1"/>
+      <polygon points="0,-10 5,1 0,0 -5,1" fill="#d32f2f" stroke="#7a1a18" stroke-width="0.6" stroke-linejoin="round"/>
+      <polygon points="0,10 5,-1 0,0 -5,-1" fill="#dddddd" stroke="#666" stroke-width="0.6" stroke-linejoin="round"/>
+      <text x="0" y="-12" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="bold" fill="#000">N</text>
+    </svg>
+  </div>
   <script src="/app.js"></script>
 </body>
 </html>`;
