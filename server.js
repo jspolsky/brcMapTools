@@ -26,15 +26,23 @@ console.log(
 const layerJson = JSON.stringify(layerData);
 const appJs = readFileSync(path.join(__dirname, 'public', 'app.js'), 'utf8');
 
+const CAMPS_PATH = path.join(__dirname, '2025', 'camps.json');
+const GEOCODED_PATH = path.join(__dirname, '2025', 'camps-geocoded.json');
 let campsJson = '[]';
 try {
-  const camps = JSON.parse(readFileSync(path.join(__dirname, '2025', 'camps.json'), 'utf8'));
+  const camps = JSON.parse(readFileSync(CAMPS_PATH, 'utf8'));
   const names = camps.map(c => c && c.name).filter(n => typeof n === 'string' && n.length);
   campsJson = JSON.stringify(names);
   console.log(`Loaded ${names.length} canonical camp names from camps.json`);
 } catch (err) {
   console.warn(`Could not load camps.json (${err.message}); name matching disabled`);
 }
+
+// Same normalization the client uses so coord-map keys line up.
+const normalizeCampName = s => String(s)
+  .toLowerCase()
+  .replace(/&/g, 'and')
+  .replace(/[^a-z0-9]/g, '');
 
 const CORRECTIONS_PATH = path.join(__dirname, '2025', 'corrections.json');
 let correctionsData = { version: 1, corrections: [] };
@@ -161,6 +169,55 @@ const server = http.createServer((req, res) => {
       console.log(`Correction added (${parsed.type}); total ${correctionsData.corrections.length}`);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ count: correctionsData.corrections.length }));
+    });
+  } else if (url === '/camps-geocoded' && req.method === 'POST') {
+    // Client posts { coords: { normalizedName: { latitude, longitude } } } once
+    // mapping is complete. We merge against the on-disk camps.json so the
+    // output preserves every field — only injecting `location.centroid`.
+    let body = '';
+    req.on('data', chunk => { body += chunk; if (body.length > 5e6) req.destroy(); });
+    req.on('end', () => {
+      let parsed;
+      try { parsed = JSON.parse(body); }
+      catch (err) {
+        res.writeHead(400, { 'Content-Type': 'text/plain' }); res.end('Invalid JSON'); return;
+      }
+      const coords = parsed && parsed.coords;
+      if (!coords || typeof coords !== 'object') {
+        res.writeHead(400, { 'Content-Type': 'text/plain' }); res.end('Missing coords'); return;
+      }
+      let camps;
+      try { camps = JSON.parse(readFileSync(CAMPS_PATH, 'utf8')); }
+      catch (err) {
+        res.writeHead(500, { 'Content-Type': 'text/plain' });
+        res.end('Could not read camps.json: ' + err.message);
+        return;
+      }
+      if (!Array.isArray(camps)) {
+        res.writeHead(500, { 'Content-Type': 'text/plain' }); res.end('camps.json is not an array'); return;
+      }
+      let geocodedCount = 0;
+      const out = camps.map(c => {
+        if (!c || typeof c !== 'object' || typeof c.name !== 'string') return c;
+        const ll = coords[normalizeCampName(c.name)];
+        if (!ll || !isFinite(ll.latitude) || !isFinite(ll.longitude)) return c;
+        geocodedCount++;
+        const location = Object.assign({}, c.location || {}, {
+          centroid: { latitude: ll.latitude, longitude: ll.longitude },
+        });
+        return Object.assign({}, c, { location });
+      });
+      try {
+        const tmp = GEOCODED_PATH + '.tmp';
+        writeFileSync(tmp, JSON.stringify(out, null, 2));
+        renameSync(tmp, GEOCODED_PATH);
+      } catch (err) {
+        console.warn('Failed to write camps-geocoded.json:', err.message);
+        res.writeHead(500, { 'Content-Type': 'text/plain' }); res.end('Could not write file'); return;
+      }
+      console.log(`Wrote camps-geocoded.json: ${out.length} camps, ${geocodedCount} with centroid`);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ total: out.length, geocoded: geocodedCount }));
     });
   } else {
     res.writeHead(404, { 'Content-Type': 'text/plain' });

@@ -1244,7 +1244,53 @@ function renderStatusBar() {
     mkBtn('FIX', () => enterInteractiveMode('unmatched'));
     return;
   }
+  // Mapping is complete — hide the status bar and emit camps-geocoded.json.
   bar.style.display = 'none';
+  emitGeocodedOutput();
+}
+
+function mappingComplete() {
+  if (!layerData) return false;
+  if (!goldenSpike || !mapScale || !spikeLatLon) return false;
+  if (unclosedList.length) return false;
+  if (!addPolygonsStepDone) return false;
+  if (unmatchedList.length) return false;
+  return true;
+}
+
+// Serialized payload of the last successful emission. Re-emit only when the
+// data actually changes, so repeated renderStatusBar calls in the done state
+// don't hit the disk.
+let lastGeocodedEmitted = null;
+
+function emitGeocodedOutput() {
+  if (!mappingComplete()) { lastGeocodedEmitted = null; return; }
+  const coords = {};
+  for (const co of campOutlines) {
+    if (!co || co.previewHidden) continue;
+    if (!co.name) continue;
+    const c = polygonCentroid(co.cmds);
+    if (!c) continue;
+    const ll = pdfToLatLon(c.x, c.y);
+    if (!ll) continue;
+    coords[normalizeName(co.name)] = { latitude: ll.latitude, longitude: ll.longitude };
+  }
+  const payload = JSON.stringify({ coords });
+  if (payload === lastGeocodedEmitted) return;
+  lastGeocodedEmitted = payload;
+  fetch('/camps-geocoded', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: payload,
+  }).then(r => {
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return r.json();
+  }).then(res => {
+    console.log(`Wrote camps-geocoded.json: ${res.total} camps, ${res.geocoded} with centroid`);
+  }).catch(err => {
+    lastGeocodedEmitted = null; // retry on next opportunity
+    console.warn('Failed to write camps-geocoded.json:', err.message);
+  });
 }
 
 function buildPath2D(cmds) {
@@ -2346,6 +2392,29 @@ function pinLocation(cmds, segments) {
 // Falls back to a vertex average if the polygon is degenerate (zero signed
 // area), and to the bounding-box center if there are fewer than 3 vertices.
 const PIN_CENTROID_CURVE_SAMPLES = 8;
+
+// Convert a PDF user-space point to geographic (lat, lon) using the spike
+// location + map scale + BRC orientation. The 4:30↔10:30 diagonal is the real-
+// world N-S axis (10:30 = N, 4:30 = S), so 12:00 sits at azimuth 45° (NE):
+//   PDF +Y (clock 12) → (east, north) = (cos45°,  cos45°)
+//   PDF +X (clock 3)  → (east, north) = (cos45°, −cos45°)
+// Flat-earth conversion suffices for the ~1.5-mile city footprint.
+function pdfToLatLon(pdfX, pdfY) {
+  if (!goldenSpike || !mapScale || !spikeLatLon) return null;
+  const dxFt = (pdfX - goldenSpike.x) / mapScale;
+  const dyFt = (pdfY - goldenSpike.y) / mapScale;
+  const C = Math.SQRT1_2; // cos 45° = sin 45°
+  const eastFt  = C * (dxFt + dyFt);
+  const northFt = C * (dyFt - dxFt);
+  const phi = spikeLatLon.lat * Math.PI / 180;
+  const mPerDegLat = 111132.92 - 559.82 * Math.cos(2 * phi) + 1.175 * Math.cos(4 * phi);
+  const mPerDegLon = 111412.84 * Math.cos(phi) - 93.5 * Math.cos(3 * phi) + 0.118 * Math.cos(5 * phi);
+  const M_PER_FT = 0.3048;
+  return {
+    latitude:  spikeLatLon.lat + northFt * M_PER_FT / mPerDegLat,
+    longitude: spikeLatLon.lon + eastFt  * M_PER_FT / mPerDegLon,
+  };
+}
 
 function polygonCentroid(cmds) {
   const pts = [];
