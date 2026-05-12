@@ -17,6 +17,7 @@ const BRC_NORTH_ROTATION = Math.PI / 4;
 let campOutlines = [];          // [{ path: Path2D, bbox, cmds, name, matched }]
 let callouts = [];              // [{ aX, aY, bX, bY }] — leader lines from Listed Name Callouts
 let canonicalByKey = new Map(); // normalizedKey -> original camps.json name
+let campDataByKey = new Map();  // normalizedKey -> { name, location_string, dimensions, exact_location }
 let hoveredIdx = -1;
 let hoveredName = '';
 let lastClientX = 0, lastClientY = 0;
@@ -1266,16 +1267,20 @@ let lastGeocodedEmitted = null;
 function emitGeocodedOutput() {
   if (!mappingComplete()) { lastGeocodedEmitted = null; return; }
   const coords = {};
+  const borders = {};
   for (const co of campOutlines) {
     if (!co || co.previewHidden) continue;
     if (!co.name) continue;
+    const key = normalizeName(co.name);
     const c = polygonCentroid(co.cmds);
-    if (!c) continue;
-    const ll = pdfToLatLon(c.x, c.y);
-    if (!ll) continue;
-    coords[normalizeName(co.name)] = { latitude: ll.latitude, longitude: ll.longitude };
+    if (c) {
+      const ll = pdfToLatLon(c.x, c.y);
+      if (ll) coords[key] = { type: 'Point', coordinates: [ll.longitude, ll.latitude] };
+    }
+    const ring = polygonToLatLngRing(co.cmds);
+    if (ring) borders[key] = { type: 'Polygon', coordinates: [ring] };
   }
-  const payload = JSON.stringify({ coords });
+  const payload = JSON.stringify({ coords, borders });
   if (payload === lastGeocodedEmitted) return;
   lastGeocodedEmitted = payload;
   fetch('/camps-geocoded', {
@@ -1286,10 +1291,13 @@ function emitGeocodedOutput() {
     if (!r.ok) throw new Error('HTTP ' + r.status);
     return r.json();
   }).then(res => {
-    console.log(`Wrote camps-geocoded.json: ${res.total} camps, ${res.geocoded} with centroid`);
+    console.log(
+      `Wrote camps-geocoded.json (${res.geocoded}/${res.total} centroids) and ` +
+      `camps-geocoded-with-borders.json (${res.withBorders} borders)`
+    );
   }).catch(err => {
     lastGeocodedEmitted = null; // retry on next opportunity
-    console.warn('Failed to write camps-geocoded.json:', err.message);
+    console.warn('Failed to write geocoded output:', err.message);
   });
 }
 
@@ -1837,25 +1845,55 @@ function draw() {
   // close to ~100 CSS px and draws a labelled tick-bar.
   if (mapScale && view.initialized) drawScaleBar();
 
-  // Bottom-right HUD: hovered camp name, 12pt sans-serif.
+  // Bottom-right HUD: hovered camp name + (when available) the canonical
+  // location_string / dimensions / exact_location pulled from camps.json.
   if (hoveredName) {
     const fontPx = 12 * dpr;
-    ctx.font = fontPx + 'px sans-serif';
-    ctx.textBaseline = 'alphabetic';
-    ctx.textAlign = 'right';
+    const lineGap = 4 * dpr;
     const padX = 10 * dpr, padY = 8 * dpr, margin = 16 * dpr;
-    const w = ctx.measureText(hoveredName).width;
-    const boxW = w + padX * 2;
-    const boxH = fontPx + padY * 2;
+    const boldFont = 'bold ' + fontPx + 'px sans-serif';
+    const plainFont = fontPx + 'px sans-serif';
+
+    const camp = campDataByKey.get(normalizeName(hoveredName));
+    const subLines = camp ? [
+      camp.location_string,
+      camp.dimensions,
+      camp.exact_location,
+    ].filter(s => typeof s === 'string' && s.length > 0) : [];
+
+    // Measure widest line using the appropriate font for each.
+    ctx.font = boldFont;
+    let maxW = ctx.measureText(hoveredName).width;
+    ctx.font = plainFont;
+    for (const s of subLines) {
+      const w = ctx.measureText(s).width;
+      if (w > maxW) maxW = w;
+    }
+
+    const lineCount = 1 + subLines.length;
+    const boxW = maxW + padX * 2;
+    const boxH = padY * 2 + fontPx * lineCount + lineGap * (lineCount - 1);
     const boxX = canvas.width  - margin - boxW;
     const boxY = canvas.height - margin - boxH;
-    ctx.fillStyle = 'rgba(255,255,255,0.9)';
+
+    ctx.fillStyle = 'rgba(255,255,255,0.92)';
     ctx.fillRect(boxX, boxY, boxW, boxH);
     ctx.strokeStyle = 'rgba(0,0,0,0.2)';
     ctx.lineWidth = 1 * dpr;
     ctx.strokeRect(boxX + 0.5, boxY + 0.5, boxW - 1, boxH - 1);
+
     ctx.fillStyle = '#000';
-    ctx.fillText(hoveredName, boxX + boxW - padX, boxY + boxH - padY);
+    ctx.textBaseline = 'alphabetic';
+    ctx.textAlign = 'right';
+    const xRight = boxX + boxW - padX;
+    let baseline = boxY + padY + fontPx;
+    ctx.font = boldFont;
+    ctx.fillText(hoveredName, xRight, baseline);
+    ctx.font = plainFont;
+    for (const s of subLines) {
+      baseline += lineGap + fontPx;
+      ctx.fillText(s, xRight, baseline);
+    }
   }
 
   // Drawing-mode HUD: in-progress polygon overlay in device-pixel space, drawn
@@ -2416,7 +2454,12 @@ function pdfToLatLon(pdfX, pdfY) {
   };
 }
 
-function polygonCentroid(cmds) {
+// Walk `cmds` and emit a polyline of [x, y] PDF points. Curves are sampled at
+// PIN_CENTROID_CURVE_SAMPLES per segment (cubic Bernstein basis); 'Z' resets
+// the cursor to the start but does NOT push a closure point. Callers that
+// need explicit ring closure (e.g. GeoJSON) append a copy of the first point
+// themselves.
+function flattenCmds(cmds) {
   const pts = [];
   let cx = 0, cy = 0, startX = 0, startY = 0;
   const sampleBezier = (p0, p1, p2, p3) => {
@@ -2446,6 +2489,11 @@ function polygonCentroid(cmds) {
       case 'Z': cx = startX; cy = startY; break;
     }
   }
+  return pts;
+}
+
+function polygonCentroid(cmds) {
+  const pts = flattenCmds(cmds);
   if (pts.length < 3) {
     if (!pts.length) return null;
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
@@ -2469,6 +2517,26 @@ function polygonCentroid(cmds) {
     return { x: sx / pts.length, y: sy / pts.length };
   }
   return { x: accX / (3 * area2), y: accY / (3 * area2) };
+}
+
+// Build a GeoJSON Polygon outer ring (array of [longitude, latitude] pairs) in
+// true geographic coordinates for one Camp Outlines path. Curves are flattened
+// at the same density as the centroid. Ring is explicitly closed (last == first).
+// Returns null if the polygon is degenerate or geocoding is unavailable.
+function polygonToLatLngRing(cmds) {
+  const pts = flattenCmds(cmds);
+  if (pts.length < 3) return null;
+  const ring = [];
+  for (const [x, y] of pts) {
+    const ll = pdfToLatLon(x, y);
+    if (!ll) return null;
+    ring.push([ll.longitude, ll.latitude]);
+  }
+  const first = ring[0], last = ring[ring.length - 1];
+  if (first[0] !== last[0] || first[1] !== last[1]) {
+    ring.push([first[0], first[1]]);
+  }
+  return ring;
 }
 
 // Google-Maps-style location pin: red teardrop with a white inset dot. Drawn
@@ -2769,11 +2837,14 @@ Promise.all([
   fetch('/layers.json').then(r => r.json()),
   fetch('/camps.json').then(r => r.json()).catch(() => []),
   fetch('/corrections.json').then(r => r.json()).catch(() => ({ corrections: [] })),
-]).then(([d, names, correctionsDoc]) => {
+]).then(([d, camps, correctionsDoc]) => {
   layerData = d;
-  for (const n of (Array.isArray(names) ? names : [])) {
-    const k = normalizeName(n);
-    if (k && !canonicalByKey.has(k)) canonicalByKey.set(k, n);
+  for (const c of (Array.isArray(camps) ? camps : [])) {
+    if (!c || typeof c.name !== 'string') continue;
+    const k = normalizeName(c.name);
+    if (!k) continue;
+    if (!canonicalByKey.has(k)) canonicalByKey.set(k, c.name);
+    if (!campDataByKey.has(k)) campDataByKey.set(k, c);
   }
   // Apply persisted corrections to the in-memory layerData BEFORE buildHitTest /
   // unclosed-list / name precompute so all downstream logic sees the corrected geometry.

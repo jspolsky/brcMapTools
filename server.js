@@ -28,12 +28,26 @@ const appJs = readFileSync(path.join(__dirname, 'public', 'app.js'), 'utf8');
 
 const CAMPS_PATH = path.join(__dirname, '2025', 'camps.json');
 const GEOCODED_PATH = path.join(__dirname, '2025', 'camps-geocoded.json');
+const GEOCODED_WITH_BORDERS_PATH = path.join(__dirname, '2025', 'camps-geocoded-with-borders.json');
 let campsJson = '[]';
 try {
   const camps = JSON.parse(readFileSync(CAMPS_PATH, 'utf8'));
-  const names = camps.map(c => c && c.name).filter(n => typeof n === 'string' && n.length);
-  campsJson = JSON.stringify(names);
-  console.log(`Loaded ${names.length} canonical camp names from camps.json`);
+  // Send only the fields the client needs (name for matching; location_string /
+  // dimensions / exact_location for the hover tooltip). Other fields like
+  // contact_email / description stay server-side.
+  const trimmed = [];
+  for (const c of camps) {
+    if (!c || typeof c.name !== 'string' || !c.name.length) continue;
+    const loc = c.location || {};
+    trimmed.push({
+      name: c.name,
+      location_string: typeof c.location_string === 'string' ? c.location_string : '',
+      dimensions: typeof loc.dimensions === 'string' ? loc.dimensions : '',
+      exact_location: typeof loc.exact_location === 'string' ? loc.exact_location : '',
+    });
+  }
+  campsJson = JSON.stringify(trimmed);
+  console.log(`Loaded ${trimmed.length} canonical camp entries from camps.json`);
 } catch (err) {
   console.warn(`Could not load camps.json (${err.message}); name matching disabled`);
 }
@@ -171,9 +185,12 @@ const server = http.createServer((req, res) => {
       res.end(JSON.stringify({ count: correctionsData.corrections.length }));
     });
   } else if (url === '/camps-geocoded' && req.method === 'POST') {
-    // Client posts { coords: { normalizedName: { latitude, longitude } } } once
-    // mapping is complete. We merge against the on-disk camps.json so the
-    // output preserves every field — only injecting `location.centroid`.
+    // Client posts { coords, borders } once mapping is complete:
+    //   coords  : { normalizedName: { latitude, longitude } }   — polygon centroid
+    //   borders : { normalizedName: { type: 'Polygon', coordinates: [[[lng, lat], ...]] } }
+    // We merge both against the on-disk camps.json. Two output files are
+    // written: the slim one (centroid only) and a strict superset with
+    // location.border attached as well.
     let body = '';
     req.on('data', chunk => { body += chunk; if (body.length > 5e6) req.destroy(); });
     req.on('end', () => {
@@ -186,6 +203,9 @@ const server = http.createServer((req, res) => {
       if (!coords || typeof coords !== 'object') {
         res.writeHead(400, { 'Content-Type': 'text/plain' }); res.end('Missing coords'); return;
       }
+      const borders = (parsed && parsed.borders && typeof parsed.borders === 'object')
+        ? parsed.borders
+        : {};
       let camps;
       try { camps = JSON.parse(readFileSync(CAMPS_PATH, 'utf8')); }
       catch (err) {
@@ -197,27 +217,60 @@ const server = http.createServer((req, res) => {
         res.writeHead(500, { 'Content-Type': 'text/plain' }); res.end('camps.json is not an array'); return;
       }
       let geocodedCount = 0;
-      const out = camps.map(c => {
-        if (!c || typeof c !== 'object' || typeof c.name !== 'string') return c;
-        const ll = coords[normalizeCampName(c.name)];
-        if (!ll || !isFinite(ll.latitude) || !isFinite(ll.longitude)) return c;
-        geocodedCount++;
-        const location = Object.assign({}, c.location || {}, {
-          centroid: { latitude: ll.latitude, longitude: ll.longitude },
-        });
-        return Object.assign({}, c, { location });
-      });
+      let borderCount = 0;
+      const slimOut = [];
+      const richOut = [];
+      for (const c of camps) {
+        if (!c || typeof c !== 'object' || typeof c.name !== 'string') {
+          slimOut.push(c);
+          richOut.push(c);
+          continue;
+        }
+        const key = normalizeCampName(c.name);
+        const ll = coords[key];
+        const border = borders[key];
+        const hasCentroid = ll && ll.type === 'Point' && Array.isArray(ll.coordinates)
+          && ll.coordinates.length === 2
+          && isFinite(ll.coordinates[0]) && isFinite(ll.coordinates[1]);
+        const hasBorder = border && border.type === 'Polygon' && Array.isArray(border.coordinates);
+        if (!hasCentroid && !hasBorder) {
+          slimOut.push(c);
+          richOut.push(c);
+          continue;
+        }
+        if (hasCentroid) geocodedCount++;
+        if (hasBorder)   borderCount++;
+        const slimLocation = Object.assign({}, c.location || {});
+        const richLocation = Object.assign({}, c.location || {});
+        if (hasCentroid) {
+          const centroid = { type: 'Point', coordinates: [ll.coordinates[0], ll.coordinates[1]] };
+          slimLocation.centroid = centroid;
+          richLocation.centroid = centroid;
+        }
+        if (hasBorder) {
+          richLocation.border = { type: 'Polygon', coordinates: border.coordinates };
+        }
+        slimOut.push(Object.assign({}, c, { location: slimLocation }));
+        richOut.push(Object.assign({}, c, { location: richLocation }));
+      }
+      const writeAtomic = (filePath, data) => {
+        const tmp = filePath + '.tmp';
+        writeFileSync(tmp, JSON.stringify(data, null, 2));
+        renameSync(tmp, filePath);
+      };
       try {
-        const tmp = GEOCODED_PATH + '.tmp';
-        writeFileSync(tmp, JSON.stringify(out, null, 2));
-        renameSync(tmp, GEOCODED_PATH);
+        writeAtomic(GEOCODED_PATH, slimOut);
+        writeAtomic(GEOCODED_WITH_BORDERS_PATH, richOut);
       } catch (err) {
-        console.warn('Failed to write camps-geocoded.json:', err.message);
+        console.warn('Failed to write geocoded output:', err.message);
         res.writeHead(500, { 'Content-Type': 'text/plain' }); res.end('Could not write file'); return;
       }
-      console.log(`Wrote camps-geocoded.json: ${out.length} camps, ${geocodedCount} with centroid`);
+      console.log(
+        `Wrote camps-geocoded.json (${geocodedCount}/${slimOut.length} centroids) and ` +
+        `camps-geocoded-with-borders.json (${borderCount} borders)`
+      );
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ total: out.length, geocoded: geocodedCount }));
+      res.end(JSON.stringify({ total: slimOut.length, geocoded: geocodedCount, withBorders: borderCount }));
     });
   } else {
     res.writeHead(404, { 'Content-Type': 'text/plain' });
