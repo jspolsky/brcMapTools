@@ -90,11 +90,14 @@ const SCALE_RINGS = [
   [5730, 50], // K (Kilgore)
 ];
 
-// Radial streets, as { hour, widthFt, fromFt, toFt }. Two sets:
+// Radial streets, as { hour, widthFt, fromFt, toFt }. Three sets:
 //   - clockface-numbered avenues every half hour from 2:00 to 10:00 inclusive,
 //     40' wide, running from Esplanade inner (2480') to Kilgore outer (5780');
 //   - Community Paths between Farmer and Kilgore at 3:45 / 4:15 / 4:45 / 5:15 /
-//     6:45 / 7:15 / 7:45 / 8:15, 20' wide.
+//     6:45 / 7:15 / 7:45 / 8:15, 20' wide;
+//   - 40'-wide outer radials between Farmer and Kilgore at the remaining :15
+//     and :45 positions not occupied by a Community Path: 2:15 / 2:45 / 3:15 /
+//     5:45 / 6:15 / 8:45 / 9:15 / 9:45.
 const SCALE_RADIALS = (() => {
   const arr = [];
   for (let h = 2; h <= 10 + 1e-9; h += 0.5) {
@@ -102,6 +105,9 @@ const SCALE_RADIALS = (() => {
   }
   for (const h of [3.75, 4.25, 4.75, 5.25, 6.75, 7.25, 7.75, 8.25]) {
     arr.push({ hour: h, widthFt: 20, fromFt: 4560, toFt: 5730 });
+  }
+  for (const h of [2.25, 2.75, 3.25, 5.75, 6.25, 8.75, 9.25, 9.75]) {
+    arr.push({ hour: h, widthFt: 40, fromFt: 4560, toFt: 5730 });
   }
   return arr;
 })();
@@ -1646,6 +1652,17 @@ function draw() {
   }
   ctx.stroke();
 
+  // Hovered-camp frontage: orange double-width overlay on segments that line
+  // up with an ideal street. Drawn after Pass 1 so it covers the black stroke.
+  if (hoveredIdx >= 0 && hoveredIdx < campOutlines.length && !hideCampOutlines
+      && goldenSpike && mapScale > 0) {
+    const hoveredCmds = campOutlines[hoveredIdx].cmds;
+    const hoveredFrontage = frontageSegments(hoveredCmds);
+    drawFrontage(hoveredFrontage);
+    const pin = pinLocation(hoveredCmds, hoveredFrontage);
+    if (pin) drawPin(pin.x, pin.y);
+  }
+
   // Pass 2: unclosed Camp Outline polygons in red, double-width — so the artist's
   // missing closePath stands out at a glance. Skip preview items; pass 3 styles them.
   if (!hideCampOutlines) {
@@ -1947,6 +1964,419 @@ function drawScaleBar() {
 
   ctx.fillStyle = '#000';
   ctx.fillText(label, cx, barY - tickH - gap);
+}
+
+// Detect "frontage": polygon segments that lie along a real BRC street, either
+// an annular ring curb (inner or outer edge) or a radial avenue / Community
+// Path curb. Requires the spike + scale to be calibrated; tolerates a 5'
+// fudge factor since hand-traced polygons rarely sit exactly on the curb.
+//
+// Handles both straight segments (L, Z-implied close) and cubic curves (C, V,
+// Y). The PDF typically approximates annular arcs with one or two beziers per
+// quadrant, so curve-handling is essential to catch most annular frontage.
+// Curves are checked for annular frontage only (radials are straight by
+// definition); if matched, the original bezier is preserved for rendering so
+// the orange overlay traces the actual arc rather than its chord.
+const FRONTAGE_CURVE_SAMPLES = 9; // t=0,0.125,…,1 — enough to catch any deviation from a curb arc
+// Discard segments with visible extent below this many PDF units. Z-closes
+// frequently produce a zero-length L when the polygon's last drawn point
+// already matches the M anchor; without this filter those phantom segments
+// pass the curb test (a point trivially lies along its own distance to a
+// curb), pollute edge grouping, and produce zero-vector tangents.
+const FRONTAGE_MIN_SEG_LEN = 0.5;
+
+function frontageSegments(cmds) {
+  if (!goldenSpike || !(mapScale > 0)) return [];
+  const fudge = 5 * mapScale;
+  const sx = goldenSpike.x, sy = goldenSpike.y;
+
+  const annularRadii = [];
+  for (const [innerFt, widthFt] of SCALE_RINGS) {
+    annularRadii.push(innerFt * mapScale);
+    annularRadii.push((innerFt + widthFt) * mapScale);
+  }
+
+  const distToSpike = (x, y) => Math.hypot(x - sx, y - sy);
+
+  const isLineAlongAnnular = (x1, y1, x2, y2) => {
+    const d1 = distToSpike(x1, y1), d2 = distToSpike(x2, y2);
+    for (const r of annularRadii) {
+      if (Math.abs(d1 - r) < fudge && Math.abs(d2 - r) < fudge) return true;
+    }
+    return false;
+  };
+
+  const isLineAlongRadial = (x1, y1, x2, y2) => {
+    const dx1 = x1 - sx, dy1 = y1 - sy;
+    const dx2 = x2 - sx, dy2 = y2 - sy;
+    for (const { hour, widthFt, fromFt, toFt } of SCALE_RADIALS) {
+      const a = hour * Math.PI / 6;
+      const dirX = Math.sin(a), dirY = Math.cos(a);
+      const perpX = Math.cos(a), perpY = -Math.sin(a);
+      const along1 = dx1 * dirX + dy1 * dirY;
+      const along2 = dx2 * dirX + dy2 * dirY;
+      const fromPdf = fromFt * mapScale - fudge;
+      const toPdf   = toFt   * mapScale + fudge;
+      if (along1 < fromPdf || along1 > toPdf) continue;
+      if (along2 < fromPdf || along2 > toPdf) continue;
+      const perp1 = dx1 * perpX + dy1 * perpY;
+      const perp2 = dx2 * perpX + dy2 * perpY;
+      const hw = (widthFt / 2) * mapScale;
+      if (Math.abs(perp1 - hw) < fudge && Math.abs(perp2 - hw) < fudge) return true;
+      if (Math.abs(perp1 + hw) < fudge && Math.abs(perp2 + hw) < fudge) return true;
+    }
+    return false;
+  };
+
+  // Sample a cubic bezier at FRONTAGE_CURVE_SAMPLES points and check whether
+  // all samples fall within `fudge` of the same annular curb radius. Tracks
+  // min/max distance per radius — if (max - r) and (r - min) both stay under
+  // fudge for some r, the curve hugs that curb.
+  const isCurveAlongAnnular = (p0, p1, p2, p3) => {
+    let minD = Infinity, maxD = -Infinity;
+    for (let i = 0; i < FRONTAGE_CURVE_SAMPLES; i++) {
+      const t = i / (FRONTAGE_CURVE_SAMPLES - 1);
+      const u = 1 - t;
+      const w0 = u*u*u, w1 = 3*u*u*t, w2 = 3*u*t*t, w3 = t*t*t;
+      const x = w0*p0[0] + w1*p1[0] + w2*p2[0] + w3*p3[0];
+      const y = w0*p0[1] + w1*p1[1] + w2*p2[1] + w3*p3[1];
+      const d = distToSpike(x, y);
+      if (d < minD) minD = d;
+      if (d > maxD) maxD = d;
+    }
+    for (const r of annularRadii) {
+      if (maxD - r < fudge && r - minD < fudge) return true;
+    }
+    return false;
+  };
+
+  const tooShort = (x1, y1, x2, y2) => Math.hypot(x2 - x1, y2 - y1) < FRONTAGE_MIN_SEG_LEN;
+
+  const out = [];
+  let startX = 0, startY = 0, cx = 0, cy = 0;
+  for (const c of cmds) {
+    switch (c[0]) {
+      case 'M':
+        cx = c[1]; cy = c[2]; startX = cx; startY = cy;
+        break;
+      case 'L': {
+        const x = c[1], y = c[2];
+        if (!tooShort(cx, cy, x, y) &&
+            (isLineAlongAnnular(cx, cy, x, y) || isLineAlongRadial(cx, cy, x, y))) {
+          out.push({ t: 'L', x0: cx, y0: cy, x: x, y: y });
+        }
+        cx = x; cy = y;
+        break;
+      }
+      case 'C': {
+        // [_, ax, ay, bx, by, x, y] — standard cubic
+        const ax = c[1], ay = c[2], bx = c[3], by = c[4], x = c[5], y = c[6];
+        if (!tooShort(cx, cy, x, y) && isCurveAlongAnnular([cx, cy], [ax, ay], [bx, by], [x, y])) {
+          out.push({ t: 'C', x0: cx, y0: cy, ax, ay, bx, by, x, y });
+        }
+        cx = x; cy = y;
+        break;
+      }
+      case 'V': {
+        // [_, bx, by, x, y] — first control implicit = current point
+        const bx = c[1], by = c[2], x = c[3], y = c[4];
+        if (!tooShort(cx, cy, x, y) && isCurveAlongAnnular([cx, cy], [cx, cy], [bx, by], [x, y])) {
+          out.push({ t: 'C', x0: cx, y0: cy, ax: cx, ay: cy, bx, by, x, y });
+        }
+        cx = x; cy = y;
+        break;
+      }
+      case 'Y': {
+        // [_, ax, ay, x, y] — second control implicit = end point
+        const ax = c[1], ay = c[2], x = c[3], y = c[4];
+        if (!tooShort(cx, cy, x, y) && isCurveAlongAnnular([cx, cy], [ax, ay], [x, y], [x, y])) {
+          out.push({ t: 'C', x0: cx, y0: cy, ax, ay, bx: x, by: y, x, y });
+        }
+        cx = x; cy = y;
+        break;
+      }
+      case 'Z':
+        if (!tooShort(cx, cy, startX, startY) &&
+            (isLineAlongAnnular(cx, cy, startX, startY) || isLineAlongRadial(cx, cy, startX, startY))) {
+          out.push({ t: 'L', x0: cx, y0: cy, x: startX, y: startY });
+        }
+        cx = startX; cy = startY;
+        break;
+    }
+  }
+  return out;
+}
+
+function drawFrontage(segments) {
+  if (!segments.length) return;
+  const s = view.scale;
+  ctx.strokeStyle = '#FF8800'; // orange
+  ctx.lineWidth = (dpr / s) * 4; // 4 CSS px — clearly thicker than the 1 px camp outline
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.beginPath();
+  for (const seg of segments) {
+    ctx.moveTo(seg.x0, seg.y0);
+    if (seg.t === 'L') {
+      ctx.lineTo(seg.x, seg.y);
+    } else {
+      ctx.bezierCurveTo(seg.ax, seg.ay, seg.bx, seg.by, seg.x, seg.y);
+    }
+  }
+  ctx.stroke();
+}
+
+// Pin location for a hovered camp. The frontage detector emits one segment
+// per polygon cmd, so a single conceptual frontage edge along one street is
+// commonly split into multiple segments — the artist will insert extra
+// vertices, and curved annular frontages are split across two beziers by the
+// PDF. We therefore *group* consecutive segments that share an endpoint into
+// "edges" first, then classify:
+//   1. Exactly one edge → arc-length midpoint of the whole edge chain.
+//   2. Exactly two edges whose ends touch and meet at a tangent angle in
+//      [80°, 100°] → that shared vertex (the L corner).
+//   3. Anything else (no frontage, disjoint frontages on opposite block sides,
+//      three+ edges, or a two-edge join outside the corner-angle window) →
+//      polygon centroid.
+const PIN_VERTEX_EPS = 0.5;            // PDF units — shared-endpoint tolerance
+const PIN_CORNER_ANGLE_MIN_DEG = 80;
+const PIN_CORNER_ANGLE_MAX_DEG = 100;
+const PIN_CURVE_LEN_SAMPLES = 16;      // arc-length integration steps per cubic
+
+// Direction the segment heads away from one of its endpoints. For an L this
+// is just the chord; for a cubic it's the start/end tangent (with fallback
+// when a control point coincides with its anchor — V/Y normalized segments).
+function segmentOutwardTangent(seg, atStart) {
+  if (seg.t === 'L') {
+    return atStart
+      ? [seg.x - seg.x0, seg.y - seg.y0]
+      : [seg.x0 - seg.x, seg.y0 - seg.y];
+  }
+  const cands = atStart
+    ? [[seg.ax - seg.x0, seg.ay - seg.y0],
+       [seg.bx - seg.x0, seg.by - seg.y0],
+       [seg.x  - seg.x0, seg.y  - seg.y0]]
+    : [[seg.bx - seg.x, seg.by - seg.y],
+       [seg.ax - seg.x, seg.ay - seg.y],
+       [seg.x0 - seg.x, seg.y0 - seg.y]];
+  for (const v of cands) {
+    if (Math.hypot(v[0], v[1]) > 1e-9) return v;
+  }
+  return [0, 0];
+}
+
+function segmentLength(seg) {
+  if (seg.t === 'L') return Math.hypot(seg.x - seg.x0, seg.y - seg.y0);
+  let len = 0, px = seg.x0, py = seg.y0;
+  for (let i = 1; i <= PIN_CURVE_LEN_SAMPLES; i++) {
+    const t = i / PIN_CURVE_LEN_SAMPLES, u = 1 - t;
+    const w0 = u*u*u, w1 = 3*u*u*t, w2 = 3*u*t*t, w3 = t*t*t;
+    const x = w0*seg.x0 + w1*seg.ax + w2*seg.bx + w3*seg.x;
+    const y = w0*seg.y0 + w1*seg.ay + w2*seg.by + w3*seg.y;
+    len += Math.hypot(x - px, y - py);
+    px = x; py = y;
+  }
+  return len;
+}
+
+// Point on a segment at the given arc-length distance from its start. For
+// cubics, walks the sampled polyline and lerps between adjacent samples.
+function segmentPointAtLength(seg, dist) {
+  if (seg.t === 'L') {
+    const total = Math.hypot(seg.x - seg.x0, seg.y - seg.y0);
+    const f = total > 0 ? Math.max(0, Math.min(1, dist / total)) : 0;
+    return { x: seg.x0 + f * (seg.x - seg.x0), y: seg.y0 + f * (seg.y - seg.y0) };
+  }
+  let accum = 0, px = seg.x0, py = seg.y0;
+  for (let i = 1; i <= PIN_CURVE_LEN_SAMPLES; i++) {
+    const t = i / PIN_CURVE_LEN_SAMPLES, u = 1 - t;
+    const w0 = u*u*u, w1 = 3*u*u*t, w2 = 3*u*t*t, w3 = t*t*t;
+    const x = w0*seg.x0 + w1*seg.ax + w2*seg.bx + w3*seg.x;
+    const y = w0*seg.y0 + w1*seg.ay + w2*seg.by + w3*seg.y;
+    const dl = Math.hypot(x - px, y - py);
+    if (accum + dl >= dist) {
+      const f = dl > 0 ? (dist - accum) / dl : 0;
+      return { x: px + f * (x - px), y: py + f * (y - py) };
+    }
+    accum += dl; px = x; py = y;
+  }
+  return { x: px, y: py };
+}
+
+// Group segments into maximal contiguous chains where seg[i].end == seg[i+1].start.
+function groupFrontageEdges(segments) {
+  const edges = [];
+  let cur = [];
+  for (const seg of segments) {
+    if (cur.length) {
+      const prev = cur[cur.length - 1];
+      if (Math.hypot(prev.x - seg.x0, prev.y - seg.y0) >= PIN_VERTEX_EPS) {
+        edges.push(cur);
+        cur = [];
+      }
+    }
+    cur.push(seg);
+  }
+  if (cur.length) edges.push(cur);
+  return edges;
+}
+
+// Arc-length midpoint of a chain of one or more segments.
+function edgeMidpoint(edge) {
+  const lens = edge.map(segmentLength);
+  let total = 0;
+  for (const l of lens) total += l;
+  if (total === 0) return { x: edge[0].x0, y: edge[0].y0 };
+  const target = total / 2;
+  let accum = 0;
+  for (let i = 0; i < edge.length; i++) {
+    if (accum + lens[i] >= target) return segmentPointAtLength(edge[i], target - accum);
+    accum += lens[i];
+  }
+  const last = edge[edge.length - 1];
+  return { x: last.x, y: last.y };
+}
+
+function pinLocation(cmds, segments) {
+  const edges = groupFrontageEdges(segments);
+  if (edges.length === 1) return edgeMidpoint(edges[0]);
+  if (edges.length === 2) {
+    const e1 = edges[0], e2 = edges[1];
+    const ends1 = [
+      { x: e1[0].x0, y: e1[0].y0, atStart: true,  seg: e1[0] },
+      { x: e1[e1.length-1].x, y: e1[e1.length-1].y, atStart: false, seg: e1[e1.length-1] },
+    ];
+    const ends2 = [
+      { x: e2[0].x0, y: e2[0].y0, atStart: true,  seg: e2[0] },
+      { x: e2[e2.length-1].x, y: e2[e2.length-1].y, atStart: false, seg: e2[e2.length-1] },
+    ];
+    let bestD = Infinity, bestA = null, bestB = null;
+    for (const a of ends1) for (const b of ends2) {
+      const d = Math.hypot(a.x - b.x, a.y - b.y);
+      if (d < bestD) { bestD = d; bestA = a; bestB = b; }
+    }
+    if (bestD < PIN_VERTEX_EPS) {
+      const ta = segmentOutwardTangent(bestA.seg, bestA.atStart);
+      const tb = segmentOutwardTangent(bestB.seg, bestB.atStart);
+      const ma = Math.hypot(ta[0], ta[1]), mb = Math.hypot(tb[0], tb[1]);
+      if (ma > 0 && mb > 0) {
+        const cos = Math.max(-1, Math.min(1, (ta[0]*tb[0] + ta[1]*tb[1]) / (ma * mb)));
+        const deg = Math.acos(cos) * 180 / Math.PI;
+        if (deg >= PIN_CORNER_ANGLE_MIN_DEG && deg <= PIN_CORNER_ANGLE_MAX_DEG) {
+          return { x: bestA.x, y: bestA.y };
+        }
+      }
+    }
+  }
+  return polygonCentroid(cmds);
+}
+
+// Area-weighted centroid via the shoelace formula. Curves are flattened by
+// sampling — accurate enough for camp polygons, which are nearly rectangular.
+// Falls back to a vertex average if the polygon is degenerate (zero signed
+// area), and to the bounding-box center if there are fewer than 3 vertices.
+const PIN_CENTROID_CURVE_SAMPLES = 8;
+
+function polygonCentroid(cmds) {
+  const pts = [];
+  let cx = 0, cy = 0, startX = 0, startY = 0;
+  const sampleBezier = (p0, p1, p2, p3) => {
+    for (let i = 1; i <= PIN_CENTROID_CURVE_SAMPLES; i++) {
+      const t = i / PIN_CENTROID_CURVE_SAMPLES;
+      const u = 1 - t;
+      const w0 = u*u*u, w1 = 3*u*u*t, w2 = 3*u*t*t, w3 = t*t*t;
+      pts.push([
+        w0*p0[0] + w1*p1[0] + w2*p2[0] + w3*p3[0],
+        w0*p0[1] + w1*p1[1] + w2*p2[1] + w3*p3[1],
+      ]);
+    }
+  };
+  for (const c of cmds) {
+    switch (c[0]) {
+      case 'M': cx = c[1]; cy = c[2]; startX = cx; startY = cy; pts.push([cx, cy]); break;
+      case 'L': cx = c[1]; cy = c[2]; pts.push([cx, cy]); break;
+      case 'C':
+        sampleBezier([cx, cy], [c[1], c[2]], [c[3], c[4]], [c[5], c[6]]);
+        cx = c[5]; cy = c[6]; break;
+      case 'V':
+        sampleBezier([cx, cy], [cx, cy], [c[1], c[2]], [c[3], c[4]]);
+        cx = c[3]; cy = c[4]; break;
+      case 'Y':
+        sampleBezier([cx, cy], [c[1], c[2]], [c[3], c[4]], [c[3], c[4]]);
+        cx = c[3]; cy = c[4]; break;
+      case 'Z': cx = startX; cy = startY; break;
+    }
+  }
+  if (pts.length < 3) {
+    if (!pts.length) return null;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const [x, y] of pts) {
+      if (x < minX) minX = x; if (x > maxX) maxX = x;
+      if (y < minY) minY = y; if (y > maxY) maxY = y;
+    }
+    return { x: (minX + maxX) / 2, y: (minY + maxY) / 2 };
+  }
+  let area2 = 0, accX = 0, accY = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const j = (i + 1) % pts.length;
+    const cross = pts[i][0] * pts[j][1] - pts[j][0] * pts[i][1];
+    area2 += cross;
+    accX += (pts[i][0] + pts[j][0]) * cross;
+    accY += (pts[i][1] + pts[j][1]) * cross;
+  }
+  if (Math.abs(area2) < 1e-9) {
+    let sx = 0, sy = 0;
+    for (const [x, y] of pts) { sx += x; sy += y; }
+    return { x: sx / pts.length, y: sy / pts.length };
+  }
+  return { x: accX / (3 * area2), y: accY / (3 * area2) };
+}
+
+// Google-Maps-style location pin: red teardrop with a white inset dot. Drawn
+// in screen space so the pin is a constant size regardless of zoom; the tip
+// sits exactly on (pdfX, pdfY).
+function drawPin(pdfX, pdfY) {
+  if (!layerData) return;
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+
+  const devX = view.tx + view.scale * pdfX;
+  const devY = view.ty + view.scale * (layerData.height - pdfY);
+
+  const r = 9 * dpr;
+  const h = 26 * dpr;
+  const cx = devX;
+  const cy = devY - h + r;
+  const dy = devY - cy;
+
+  // Tangent-point geometry from the tip to the head circle. dy > r always
+  // holds here (r=9, h=26 → dy=17), so sinA is well-defined.
+  const sinA = r / dy;
+  const cosA = Math.sqrt(Math.max(0, 1 - sinA * sinA));
+  const angL = Math.PI - Math.asin(sinA);
+  const angR = Math.asin(sinA);
+
+  ctx.beginPath();
+  ctx.moveTo(devX, devY);
+  ctx.lineTo(cx - r * cosA, cy + r * sinA);
+  // anticlockwise=false → canvas traces increasing angle; with end < start it
+  // adds 2π, so the arc goes over the top of the head (visually clockwise).
+  ctx.arc(cx, cy, r, angL, angR, false);
+  ctx.closePath();
+
+  ctx.fillStyle = '#E53935';
+  ctx.fill();
+  ctx.strokeStyle = '#7A1A18';
+  ctx.lineWidth = 1.5 * dpr;
+  ctx.lineJoin = 'round';
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.arc(cx, cy, r * 0.42, 0, 2 * Math.PI);
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fill();
+
+  ctx.restore();
 }
 
 function drawGoldenSpikeCross(pdfX, pdfY, color) {
