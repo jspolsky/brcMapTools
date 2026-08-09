@@ -129,9 +129,13 @@ the all-done threshold), so the files always reflect the latest state.
 
 ## Layout
 
+The data directory is named for the event year. It's set by the `YEAR`
+constant at the top of `server.js` — change that one line to work on a
+different year, and rename/create the directory to match.
+
 ```
 .
-├── 2025/
+├── 2025/                                  (named by YEAR in server.js)
 │   ├── input.pdf                          (you supply)
 │   ├── camps.json                         (you supply)
 │   ├── corrections.json                   (created/updated as you work)

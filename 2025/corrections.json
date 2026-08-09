@@ -2,26 +2,27 @@
   "version": 1,
   "corrections": [
     {
+      "type": "golden_spike",
+      "point": [
+        2156.417767014976,
+        2366.576395190263
+      ]
+    },
+    {
+      "type": "map_scale",
+      "unitsPerFoot": 0.3580396849364949
+    },
+    {
+      "type": "spike_lat_lon",
+      "lat": 40.786958,
+      "lon": -119.202994
+    },
+    {
       "type": "redraw_polygon",
       "polygonKey": "897,4531,1052,4718",
       "newCmds": [
         [
           "M",
-          472.748,
-          2265.4021
-        ],
-        [
-          "L",
-          471.397,
-          2283.7521
-        ],
-        [
-          "L",
-          488.779,
-          2284.8691
-        ],
-        [
-          "L",
           485.019,
           2359.0391
         ],
@@ -34,6 +35,21 @@
           "L",
           525.858,
           2268.5111
+        ],
+        [
+          "L",
+          472.748,
+          2265.4021
+        ],
+        [
+          "L",
+          471.39689999999996,
+          2283.7527
+        ],
+        [
+          "L",
+          489.5782496371553,
+          2285.99136777939
         ],
         [
           "Z"
@@ -65,26 +81,57 @@
       "polygonKey": "4106,887,4223,1070"
     },
     {
+      "type": "add_polygon",
+      "newCmds": [
+        [
+          "M",
+          485.019,
+          2359.0391
+        ],
+        [
+          "L",
+          463.95754484185807,
+          2358.6872185592665
+        ],
+        [
+          "L",
+          457.1872421399115,
+          2348.9549084252185
+        ],
+        [
+          "L",
+          451.2632272757083,
+          2340.0688861289136
+        ],
+        [
+          "L",
+          448.4059,
+          2336.6177
+        ],
+        [
+          "L",
+          471.39689999999996,
+          2283.7527
+        ],
+        [
+          "L",
+          489.5782496371553,
+          2285.99136777939
+        ],
+        [
+          "Z"
+        ]
+      ]
+    },
+    {
       "type": "name_override",
       "polygonKey": "1451,5697,1585,5821",
       "name": "Zendo Pod"
     },
     {
-      "type": "golden_spike",
-      "point": [
-        2156.6026037632337,
-        2366.106505893384
-      ]
-    },
-    {
-      "type": "spike_lat_lon",
-      "lat": 40.786958,
-      "lon": -119.202994
-    },
-    {
       "type": "name_override",
       "polygonKey": "1671,5689,1784,5761",
-      "name": "Trancesend"
+      "name": "TRANCESEND"
     },
     {
       "type": "name_override",
@@ -135,298 +182,6 @@
       "type": "name_override",
       "polygonKey": "6897,4641,6935,4719",
       "name": "Pour Decisions Winery"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "8179,4606,8252,4646",
-      "name": "Train of Thought"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "7640,4450,7752,4533",
-      "name": "Light Cone"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "675,4393,754,4479",
-      "name": "All Hail the Queens of Nothing"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "7011,4428,7050,4468",
-      "name": "deko"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "7006,4392,7047,4432",
-      "name": "Maple Matryoshka Mob"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "790,4364,864,4410",
-      "name": "Mooner Landing"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "6778,4219,6898,4313",
-      "name": "Nirvana Camp"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "6972,4162,7084,4219",
-      "name": "Slackers"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "6854,3946,6911,4032",
-      "name": "HAPPINESS AND JOY TOUR MASSAGE"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "6536,3744,6631,3841",
-      "name": "The Reactor Project"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "5810,3604,6024,3818",
-      "name": "MISFITS MMXXV"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "2280,3599,2383,3705",
-      "name": "Blank Slate"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "6785,3596,6913,3678",
-      "name": "RNDZVS"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "6770,3563,6818,3612",
-      "name": "Chicago Handshake"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "6755,3531,6803,3579",
-      "name": "Hydrology N Civic Responsibility"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "2161,3407,2232,3492",
-      "name": "ASTRO SHACK JaVa JoINt"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "6764,3299,6899,3466",
-      "name": "Black Rock City Welding & Repair"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "2202,3362,2303,3445",
-      "name": "Kiosk Art Support Camp"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "5941,3164,6095,3336",
-      "name": "Burners without Boundaries"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "6545,3272,6597,3324",
-      "name": "Joyism Artcar Support Camp"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "2255,3196,2306,3247",
-      "name": "Museum of One"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "4097,2913,4263,3122",
-      "name": "Purradigm Shift"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "1938,2956,2085,3120",
-      "name": "Better Bitstream Bureau"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "5058,3056,5120,3110",
-      "name": "BLM/FNW Interpretive Camp"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "4493,3007,4559,3086",
-      "name": "VRT"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "4417,2871,4637,3086",
-      "name": "Playa Info/VRT"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "7153,2897,7290,3042",
-      "name": "Arabella's Lair"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "2665,2717,2738,2796",
-      "name": "Schnitzel Camp"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "5695,2686,5767,2767",
-      "name": "the s"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "6854,2636,6957,2739",
-      "name": "Camp Prism Effect"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "5946,2608,5999,2661",
-      "name": "Tiger Man Camp"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "5554,2582,5638,2652",
-      "name": "Uncle Larry's Misguided Burners"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "4045,2591,4131,2636",
-      "name": "Your Dad's Couch: Chill Zone"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "3743,2540,3798,2619",
-      "name": "IcyHands Chillzone"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "6516,2525,6597,2607",
-      "name": "Camp Fucking Magical"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "6207,2370,6381,2555",
-      "name": "Global Hub: Camp Estonia"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "3733,2504,3782,2549",
-      "name": "noMADart"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "4925,2468,5039,2533",
-      "name": "Gianni's Fellas"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "1677,2398,1728,2450",
-      "name": "The Space Between"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "3110,2195,3191,2284",
-      "name": "Forty is the new twenty"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "1671,2165,1752,2245",
-      "name": "SomeDay Isle ..."
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "4401,2149,4480,2224",
-      "name": "Lady Bullion's Hot Brothel"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "4718,2071,4802,2120",
-      "name": "Camp Ridiculicious"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "2326,1940,2479,2092",
-      "name": "Afterlife Art Support Camp"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "4327,1911,4439,1950",
-      "name": "PlayaReal ID"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "4617,1409,4661,1484",
-      "name": "Camp Yellow Umbrella"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "4327,1433,4401,1467",
-      "name": "Collective Cognition"
-    },
-    {
-      "type": "name_override",
-      "polygonKey": "3735,1324,3815,1371",
-      "name": "Lakeside Oriental Sanctuary"
-    },
-    {
-      "type": "add_polygon",
-      "newCmds": [
-        [
-          "M",
-          463.7900811825217,
-          2359.0094951756364
-        ],
-        [
-          "L",
-          485.019,
-          2359.0391
-        ],
-        [
-          "L",
-          488.779,
-          2284.8691
-        ],
-        [
-          "L",
-          471.397,
-          2283.7521
-        ],
-        [
-          "L",
-          448.4059,
-          2336.6177
-        ],
-        [
-          "L",
-          453.626196435865,
-          2340.976796431568
-        ],
-        [
-          "L",
-          458.87207243413945,
-          2346.7144733046803
-        ],
-        [
-          "L",
-          462.4786121829531,
-          2353.9275528023077
-        ],
-        [
-          "Z"
-        ]
-      ]
-    },
-    {
-      "type": "map_scale",
-      "unitsPerFoot": 0.35814710758352436
     }
   ]
 }

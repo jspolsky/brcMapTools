@@ -5,7 +5,13 @@ import path from 'node:path';
 import { extractLayers } from './extract.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PDF_PATH = path.join(__dirname, '2025', 'input.pdf');
+
+// The event year. All input/output data lives in a directory named for it;
+// change this one constant to work on a different year.
+const YEAR = 2025;
+const DATA_DIR = path.join(__dirname, String(YEAR));
+
+const PDF_PATH = path.join(DATA_DIR, 'input.pdf');
 const PORT = Number(process.env.PORT) || 3000;
 
 const TARGET_LAYERS = [
@@ -26,9 +32,9 @@ console.log(
 const layerJson = JSON.stringify(layerData);
 const appJs = readFileSync(path.join(__dirname, 'public', 'app.js'), 'utf8');
 
-const CAMPS_PATH = path.join(__dirname, '2025', 'camps.json');
-const GEOCODED_PATH = path.join(__dirname, '2025', 'camps-geocoded.json');
-const GEOCODED_WITH_BORDERS_PATH = path.join(__dirname, '2025', 'camps-geocoded-with-borders.json');
+const CAMPS_PATH = path.join(DATA_DIR, 'camps.json');
+const GEOCODED_PATH = path.join(DATA_DIR, 'camps-geocoded.json');
+const GEOCODED_WITH_BORDERS_PATH = path.join(DATA_DIR, 'camps-geocoded-with-borders.json');
 let campsJson = '[]';
 try {
   const camps = JSON.parse(readFileSync(CAMPS_PATH, 'utf8'));
@@ -58,7 +64,7 @@ const normalizeCampName = s => String(s)
   .replace(/&/g, 'and')
   .replace(/[^a-z0-9]/g, '');
 
-const CORRECTIONS_PATH = path.join(__dirname, '2025', 'corrections.json');
+const CORRECTIONS_PATH = path.join(DATA_DIR, 'corrections.json');
 let correctionsData = { version: 1, corrections: [] };
 try {
   const parsed = JSON.parse(readFileSync(CORRECTIONS_PATH, 'utf8'));

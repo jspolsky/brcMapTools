@@ -1,0 +1,187 @@
+{
+  "version": 1,
+  "corrections": [
+    {
+      "type": "golden_spike",
+      "point": [
+        2156.068707663199,
+        2366.3149484809014
+      ]
+    },
+    {
+      "type": "map_scale",
+      "unitsPerFoot": 0.35814710758352436
+    },
+    {
+      "type": "redraw_polygon",
+      "polygonKey": "897,4531,1052,4718",
+      "newCmds": [
+        [
+          "M",
+          485.019,
+          2359.0391
+        ],
+        [
+          "L",
+          523.041,
+          2359.0391
+        ],
+        [
+          "L",
+          525.8578,
+          2268.5115
+        ],
+        [
+          "L",
+          472.748,
+          2265.4021
+        ],
+        [
+          "L",
+          471.397,
+          2283.7521
+        ],
+        [
+          "L",
+          488.779,
+          2284.8691
+        ],
+        [
+          "Z"
+        ]
+      ]
+    },
+    {
+      "type": "close_polygon",
+      "polygonKey": "6111,4553,6317,4698"
+    },
+    {
+      "type": "close_polygon",
+      "polygonKey": "4627,1506,4876,1855"
+    },
+    {
+      "type": "close_polygon",
+      "polygonKey": "4638,1828,4822,1855"
+    },
+    {
+      "type": "close_polygon",
+      "polygonKey": "4106,887,4223,1070"
+    },
+    {
+      "type": "close_polygon",
+      "polygonKey": "3859,2781,4045,2941"
+    },
+    {
+      "type": "close_polygon",
+      "polygonKey": "5552,3100,5771,3328"
+    },
+    {
+      "type": "add_polygon",
+      "newCmds": [
+        [
+          "M",
+          463.4022905081311,
+          2359.1281740377667
+        ],
+        [
+          "L",
+          485.019,
+          2359.0391
+        ],
+        [
+          "L",
+          488.779,
+          2284.8691
+        ],
+        [
+          "L",
+          471.39689999999996,
+          2283.7527
+        ],
+        [
+          "L",
+          448.4059,
+          2336.6177
+        ],
+        [
+          "L",
+          453.1160097595093,
+          2339.4740304645075
+        ],
+        [
+          "L",
+          455.50389636186793,
+          2342.78033499085
+        ],
+        [
+          "L",
+          458.0754665490234,
+          2347.7397917803637
+        ],
+        [
+          "L",
+          462.1165054145534,
+          2355.8218695114238
+        ],
+        [
+          "Z"
+        ]
+      ]
+    },
+    {
+      "type": "name_override",
+      "polygonKey": "1451,5697,1585,5821",
+      "name": "Zendo Pod"
+    },
+    {
+      "type": "name_override",
+      "polygonKey": "1671,5689,1784,5761",
+      "name": "TRANCESEND"
+    },
+    {
+      "type": "name_override",
+      "polygonKey": "1584,5670,1687,5751",
+      "name": "#My last burn"
+    },
+    {
+      "type": "name_override",
+      "polygonKey": "2009,5673,2057,5722",
+      "name": "M.E.S.S."
+    },
+    {
+      "type": "name_override",
+      "polygonKey": "1829,5433,1919,5525",
+      "name": "Cyborg Mazu"
+    },
+    {
+      "type": "name_override",
+      "polygonKey": "512,5311,631,5405",
+      "name": "Playa Beach House"
+    },
+    {
+      "type": "name_override",
+      "polygonKey": "6268,5119,6366,5260",
+      "name": "Inspiration Oasis: Swagatron"
+    },
+    {
+      "type": "name_override",
+      "polygonKey": "1645,5056,1721,5144",
+      "name": "Hookers & Peggers Naughty Cafe"
+    },
+    {
+      "type": "name_override",
+      "polygonKey": "7113,5009,7193,5091",
+      "name": "Big Ding Energy"
+    },
+    {
+      "type": "name_override",
+      "polygonKey": "6402,5009,6480,5056",
+      "name": "Firelight Film & Lemonade Retreat"
+    },
+    {
+      "type": "name_override",
+      "polygonKey": "1010,4747,1047,4820",
+      "name": "I Miss My Dog Cafe"
+    }
+  ]
+}
