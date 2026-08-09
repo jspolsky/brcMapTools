@@ -1331,6 +1331,37 @@ function buildPath2D(cmds) {
   return { path, bbox: [minX, minY, maxX, maxY] };
 }
 
+// Some years' PDFs carry the camp labels as outlined artwork rather than text
+// (see ocr.js). The server reads those glyphs and hands us both: text items for
+// matching, and the glyphs themselves so the map can show the artist's own
+// lettering — which stays legible even where the OCR didn't. Baked into one
+// Path2D at load because there are tens of thousands of them.
+let campNameArtwork = null;
+let campNameArtworkSize = 0;    // typical glyph height, for the legibility cutoff
+
+function buildCampNameArtwork() {
+  campNameArtwork = null;
+  campNameArtworkSize = 0;
+  if (!layerData) return;
+  const { width: W, height: H } = layerData;
+  const path = new Path2D();
+  const heights = [];
+  for (const item of layerData.paths) {
+    if (item.layer !== 'Camp Names') continue;
+    const { path: glyph, bbox } = buildPath2D(item.cmds);
+    // Every layer carries the page-sized artboard clip rect. Stroked it was
+    // invisible at the edge of the map; filled, it would black out the world.
+    if (bbox[2] - bbox[0] >= W * 0.99 && bbox[3] - bbox[1] >= H * 0.99) continue;
+    path.addPath(glyph);
+    heights.push(bbox[3] - bbox[1]);
+  }
+  if (!heights.length) return;
+  heights.sort((a, b) => a - b);
+  campNameArtwork = path;
+  campNameArtworkSize = heights[Math.floor(heights.length / 2)];
+  console.log(`Camp labels drawn from ${heights.length} glyph outlines in the PDF`);
+}
+
 function buildHitTest() {
   campOutlines = [];
   if (!layerData) return;
@@ -1759,12 +1790,22 @@ function draw() {
   ctx.beginPath();
   for (const item of paths) {
     if (item.layer === 'Base Map Things') continue;
+    if (item.layer === 'Camp Names') continue;   // glyph artwork: filled, not stroked
     if (hideCampOutlines && item.layer === 'Camp Outlines') continue;
     if (isUnclosedCampOutline(item)) continue;
     if (previewSet && previewSet.has(item)) continue;
     addCmdsToCurrentPath(item.cmds);
   }
   ctx.stroke();
+
+  // Camp labels that came as outlines: fill them as the letters they are, with
+  // nonzero winding — a letterform is often several overlapping contours, and
+  // even-odd would knock a white notch out of every overlap. Skipped when zoomed
+  // out far enough that they'd be illegible mush, matching the text pass below.
+  if (campNameArtwork && campNameArtworkSize * s >= 4) {
+    ctx.fillStyle = '#000';
+    ctx.fill(campNameArtwork);
+  }
 
   // Hovered-camp frontage: orange double-width overlay on segments that line
   // up with an ideal street. Drawn after Pass 1 so it covers the black stroke.
@@ -1823,6 +1864,9 @@ function draw() {
   ctx.textBaseline = 'alphabetic';
   ctx.textAlign = 'left';
   for (const t of texts) {
+    // Reconstructed from glyph outlines — those are already on screen, and the
+    // artist's lettering beats our reading of it.
+    if (t.fromGlyphs) continue;
     const m = t.transform;
     const a = m[0], b = m[1], c = m[2], d = m[3], e = m[4], f = m[5];
     const fontSize = Math.hypot(c, d);
@@ -2856,6 +2900,7 @@ Promise.all([
     c && (c.type === 'add_polygon' || c.type === 'add_polygons_done')
   );
   buildHitTest();
+  buildCampNameArtwork();
   buildCallouts();
   buildUnclosedList();
   if (unclosedList.length) console.log(`Unclosed camp outlines (drawn red): ${unclosedList.length}`);

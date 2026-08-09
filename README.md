@@ -53,7 +53,41 @@ have it ready in time for the burn, join [the org's Innovate community](https://
 npm install
 ```
 
-Requires Node ≥ 18 (uses native ES modules).
+Requires Node ≥ 18 (uses native ES modules), plus `tesseract` on your `PATH`
+(`brew install tesseract`) for any year whose PDF ships its labels as outlines
+rather than text — see below.
+
+## Different years, different PDFs
+
+The map is redrawn every year and the artists rename and restructure the PDF's
+layers as they go. `layers.js` holds one profile per year and is the only place
+that knows the difference; everything downstream speaks the 2025 vocabulary
+(`Camp Outlines`, `Camp Names`, `Listed Name Callouts`, `Base Map Things`).
+
+What changed in 2026:
+
+- **Layer names.** `Camp Outlines` became `Listed Theme Camp outlines` plus
+  `Support camps`; `Camp Names` became `Listed Camp Names` / `Unlisted Camp
+  Names`; `Listed Name Callouts` became `Callouts`.
+- **No text at all.** Every label was converted to outlines before export, so
+  the names arrive as ~15k glyph-shaped paths. `ocr.js` clusters those glyphs
+  back into labels — using the camp outlines themselves to decide which glyphs
+  belong together — renders each one upright, reads it with tesseract, and snaps
+  the result to the closest name in `camps.json`. It gets ~97% of the listed
+  camps; the rest fall into the usual unmatched-camp naming step.
+  Readings are cached in `<year>/ocr-cache.json`, so only the first run is slow
+  (~20s). Delete that file to re-read from scratch.
+- **Camp outlines are filled ribbons.** Each camp is a stroke converted to
+  outlines, i.e. two rings about 8 real feet apart. `layers.js` pulls them back
+  to the single centreline the artist actually drew, keeping the curves intact
+  so frontage detection still recognises a camp facing a circular street. A camp
+  drawn with just one ring was never closed; those come through open so the
+  client still flags them for you to fix.
+- **Callouts are filled artwork** — a dot on the camp and an outlined leader —
+  rather than a stroked two-point line, so they get converted back.
+
+To work on a new year, add a profile to `layers.js` and point `YEAR` in
+`server.js` at it.
 
 ## Run
 
@@ -139,11 +173,14 @@ different year, and rename/create the directory to match.
 │   ├── input.pdf                          (you supply)
 │   ├── camps.json                         (you supply)
 │   ├── corrections.json                   (created/updated as you work)
+│   ├── ocr-cache.json                     (cached label readings, outlined-text years)
 │   ├── camps-geocoded.json                (output)
 │   └── camps-geocoded-with-borders.json   (output)
 ├── public/
 │   └── app.js                             (browser-side logic)
 ├── extract.js                             (pdf.js layer extraction)
+├── layers.js                              (per-year PDF profiles + normalization)
+├── ocr.js                                 (reads camp names off outlined labels)
 ├── server.js                              (Node HTTP server + endpoints)
 └── package.json
 ```

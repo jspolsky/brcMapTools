@@ -3,39 +3,29 @@ import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { extractLayers } from './extract.js';
+import {
+  getLayerProfile, sourceLayerNames, toCanonicalLayers,
+  normalizeCallouts, normalizeCampOutlines, CANONICAL,
+} from './layers.js';
+import { textsFromOutlinedGlyphs } from './ocr.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 // The event year. All input/output data lives in a directory named for it;
 // change this one constant to work on a different year.
-const YEAR = 2025;
+const YEAR = 2026;
 const DATA_DIR = path.join(__dirname, String(YEAR));
 
 const PDF_PATH = path.join(DATA_DIR, 'input.pdf');
 const PORT = Number(process.env.PORT) || 3000;
 
-const TARGET_LAYERS = [
-  'Listed Name Callouts',
-  'Camp Names',
-  'Camp Outlines',
-  'Base Map Things',
-];
-
-console.log(`Extracting layers from ${PDF_PATH}...`);
-const t0 = Date.now();
-const layerData = await extractLayers(PDF_PATH, TARGET_LAYERS);
-console.log(
-  `Extracted ${layerData.paths.length} subpaths from ${TARGET_LAYERS.length} layers ` +
-  `(page ${layerData.width}x${layerData.height} pts) in ${Date.now() - t0} ms`
-);
-
-const layerJson = JSON.stringify(layerData);
-const appJs = readFileSync(path.join(__dirname, 'public', 'app.js'), 'utf8');
-
 const CAMPS_PATH = path.join(DATA_DIR, 'camps.json');
 const GEOCODED_PATH = path.join(DATA_DIR, 'camps-geocoded.json');
 const GEOCODED_WITH_BORDERS_PATH = path.join(DATA_DIR, 'camps-geocoded-with-borders.json');
+const OCR_CACHE_PATH = path.join(DATA_DIR, 'ocr-cache.json');
+
 let campsJson = '[]';
+let rosterNames = [];
 try {
   const camps = JSON.parse(readFileSync(CAMPS_PATH, 'utf8'));
   // Send only the fields the client needs (name for matching; location_string /
@@ -53,10 +43,50 @@ try {
     });
   }
   campsJson = JSON.stringify(trimmed);
+  rosterNames = trimmed.map(c => c.name);
   console.log(`Loaded ${trimmed.length} canonical camp entries from camps.json`);
 } catch (err) {
   console.warn(`Could not load camps.json (${err.message}); name matching disabled`);
 }
+
+// Pull the PDF apart, then translate whatever this year's artist did back into
+// the shape the client expects: canonical layer names, camp outlines as single
+// centrelines, callouts as two-point leaders, camp names as text. See layers.js.
+const profile = getLayerProfile(YEAR);
+console.log(`Extracting layers from ${PDF_PATH}...`);
+const t0 = Date.now();
+const raw = await extractLayers(PDF_PATH, sourceLayerNames(profile));
+const { width, height } = raw;
+
+let paths = toCanonicalLayers(raw.paths, profile);
+let texts = toCanonicalLayers(raw.texts, profile);
+
+paths = normalizeCallouts(paths, profile, width, height);
+paths = normalizeCampOutlines(paths, profile, width, height);
+
+if (profile.textStyle === 'outlined') {
+  // The glyph paths stay in the payload: the client draws the artist's own
+  // lettering and uses these text items only for matching camps to the roster.
+  texts = texts.concat(await textsFromOutlinedGlyphs(paths, {
+    width, height, rosterNames, cachePath: OCR_CACHE_PATH,
+  }));
+  // Those glyphs are 15,000-odd paths of full-precision floats. They are only
+  // ever drawn, never measured, and a hundredth of a PDF unit is far below one
+  // screen pixel at any usable zoom — so round them and halve the payload.
+  paths = paths.map(p => p.layer !== CANONICAL.CAMP_NAMES ? p : {
+    ...p,
+    cmds: p.cmds.map(c => c.map(v => typeof v === 'number' ? Math.round(v * 100) / 100 : v)),
+  });
+}
+
+const layerData = { width, height, paths, texts };
+console.log(
+  `Extracted ${paths.length} subpaths and ${texts.length} text items ` +
+  `(page ${width}x${height} pts) in ${Date.now() - t0} ms`
+);
+
+const layerJson = JSON.stringify(layerData);
+const appJs = readFileSync(path.join(__dirname, 'public', 'app.js'), 'utf8');
 
 // Same normalization the client uses so coord-map keys line up.
 const normalizeCampName = s => String(s)
@@ -245,7 +275,7 @@ const server = http.createServer((req, res) => {
           continue;
         }
         if (hasCentroid) geocodedCount++;
-        if (hasBorder)   borderCount++;
+        if (hasBorder) borderCount++;
         const slimLocation = Object.assign({}, c.location || {});
         const richLocation = Object.assign({}, c.location || {});
         if (hasCentroid) {
